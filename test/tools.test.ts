@@ -1,3 +1,5 @@
+import { ImproperlyConfigured } from '@ghuri/core'
+import { CharField, CompositePrimaryKey, IntegerField, Model } from '@ghuri/orm'
 import { action, DefaultRouter, IsAuthenticated, ModelSerializer, ModelViewSet } from '@ghuri/rest'
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
@@ -112,6 +114,28 @@ describe('generated tools', () => {
     expect(create.inputSchema.properties).not.toHaveProperty('id')
     expect(update.inputSchema.required).toEqual(['id'])
     expect(del.annotations).toMatchObject({ destructiveHint: true, readOnlyHint: false })
+  })
+
+  it('ModelTools on a composite primary key: list / create only, detail tools fail clearly', () => {
+    class Allocation extends Model({
+      pk: new CompositePrimaryKey('warehouse', 'sku'),
+      warehouse: new IntegerField(),
+      sku: new CharField({ maxLength: 10 }),
+      quantity: new IntegerField({ default: 0 }),
+    }) {
+      static Meta = { appLabel: 'shop' }
+    }
+    expect(() => new ModelTools(Allocation)).toThrow(ImproperlyConfigured)
+    expect(() => new ModelTools(Allocation, { actions: ['list', 'update'] })).toThrow(
+      "'update' look objects up by pk, but Allocation has a composite primary key",
+    )
+    const [list, create] = new ModelTools(Allocation, { actions: ['list', 'create'] }).getTools()
+    expect([list.name, create.name]).toEqual(['allocations_list', 'allocations_create'])
+    expect(Object.keys(create.inputSchema.properties as object).sort()).toEqual([
+      'quantity',
+      'sku',
+      'warehouse',
+    ])
   })
 
   it('ModelTools defaults to read-only actions', () => {

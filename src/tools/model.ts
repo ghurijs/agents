@@ -1,4 +1,4 @@
-import type { RequestUser } from '@ghuri/core'
+import { ImproperlyConfigured, type RequestUser } from '@ghuri/core'
 import {
   FieldFilter,
   ModelSerializer,
@@ -137,6 +137,16 @@ export class ModelTools extends ViewSetTools {
 
   constructor(model: any, opts: ModelToolsOptions = {}) {
     if (!model?._meta) throw new TypeError('ModelTools expects a model class.')
+    if (model._meta.isCompositePk) {
+      // Detail tools find the object by pk, which a composite primary key can't be passed as.
+      const detail = (opts.actions ?? ['list', 'retrieve']).filter((a) => a !== 'list' && a !== 'create')
+      if (detail.length)
+        throw new ImproperlyConfigured(
+          `ModelTools(${model._meta.objectName}): ${detail.map((a) => `'${a}'`).join(', ')} look objects up by pk, ` +
+            `but ${model._meta.objectName} has a composite primary key. Use actions: ['list', 'create'], or ` +
+            'ViewSetTools over a viewset with a unique lookupField.',
+        )
+    }
     const prefix =
       opts.prefix ??
       sanitizeToolName(String(model._meta.verboseNamePlural).replace(/\s+/g, '_').toLowerCase())
