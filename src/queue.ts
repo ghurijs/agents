@@ -32,7 +32,7 @@ export interface AgentJob {
   context?: Record<string, unknown>
   /** The job's run id, the same on every attempt: written on the messages it saves (see `runJob()`). */
   runId?: string
-  /** The conversation's owner lookup (`RunOptions.owner`); null: the user. */
+  /** The conversation's owner as resolved at enqueue (`RunOptions.owner`); null: the user. */
   owner?: ConversationOwner | null
   /**
    * Request context to restore around the run (`captureContext()` of `@ghuri/core`, e.g. `{ tenant: '42' }`).
@@ -84,7 +84,7 @@ export async function enqueueRun(
     runId: crypto.randomUUID(),
     ...(conversationId ? { conversationId } : {}),
     ...(opts.context ? { context: opts.context } : {}),
-    ...(owner ? { owner } : {}),
+    owner: owner ?? null,
     ...(Object.keys(carried).length ? { carried } : {}),
   }
   await queue.send(job)
@@ -148,8 +148,8 @@ export async function runJob(
     conversationId,
     context: job.context,
     ...(job.runId ? { runId: job.runId } : {}),
-    // Enqueued with an owner: the same one (no request here for `getConversationOwner()` to look at).
-    ...(job.owner ? { owner: job.owner } : {}),
+    // The owner resolved at enqueue (null: the user); there is no request here for `getConversationOwner()`.
+    ...(job.owner !== undefined ? { owner: job.owner } : {}),
   })
   return {
     conversationId: result.conversationId ?? conversationId,

@@ -327,8 +327,10 @@ swap in a conversation model with owner columns and pass `owner` (field values o
 conversations are created with them and found only by them:
 
 ```ts
-class Conversation extends Model({ ...conversationFields, app: new CharField({ maxLength: 50 }),
-                                   externalUser: new CharField({ maxLength: 100 }) }) { … }
+class Conversation extends Model({ ...conversationFields, app: new CharField({ maxLength: 50, default: '' }),
+                                   externalUser: new CharField({ maxLength: 100, default: '' }) }) {
+  static ownerFields = ['app', 'externalUser']      // an owner gives a value to each of these
+}
 // AGENTS: { CONVERSATION_MODEL: 'myapp.Conversation' }
 
 await agent.run('Hi', { owner: { app: 'shop', externalUser: '42' }, conversationId })
@@ -338,6 +340,11 @@ class Assistant extends Agent {
   getConversationOwner(user, request) { return { app: request?.auth?.app, externalUser: request?.header('x-user') } }
 }
 ```
+
+A conversation with an owner is only ever found with that same owner: never by an anonymous caller, `owner: null`
+or the account that created it. Return `undefined` from `getConversationOwner()` when the caller can't be
+identified; the endpoints then refuse unauthenticated callers, and an incomplete owner is
+`InvalidConversationOwner` (401).
 
 The conversation's `agent` column is the agent name: the `AgentRouter.register()` name over HTTP/MCP, otherwise
 `static agentName` (falling back to the class name — set `agentName` explicitly, minifiers rename classes).

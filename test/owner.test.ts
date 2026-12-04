@@ -1,6 +1,6 @@
 // Conversations owned by something other than the auth user (#17): a service whose users are another product's
 // users, identified by external ids on a swapped conversation model.
-import { AuthConfig, ContentTypesConfig, PBKDF2PasswordHasher } from '@ghuri/auth'
+import { AuthConfig, ContentTypesConfig, PBKDF2PasswordHasher, User } from '@ghuri/auth'
 import {
   AppConfig,
   anonymousUser,
@@ -22,9 +22,11 @@ import {
   Agent,
   AgentRouter,
   AgentsConfig,
+  agentTool,
   ConversationNotFound,
   conversationFields,
   getConversationModel,
+  InvalidConversationOwner,
   loadMessages,
 } from '../src/index'
 import { backends } from './helpers'
@@ -38,6 +40,8 @@ class Conversation extends Model({
 }) {
   declare static objects: Manager<Conversation>
   static Meta = { appLabel: 'ext', ordering: ['-updatedAt'] }
+  /** Who owns a conversation: the calling app and its user. */
+  static ownerFields = ['app', 'externalUser']
 }
 
 class ExtConfig extends AppConfig {
@@ -52,7 +56,8 @@ class Assistant extends Agent {
   override getConversationOwner(_user: RequestUser, request?: APIRequest) {
     const app = request?.header('x-app')
     const externalUser = request?.header('x-user')
-    return app && externalUser ? { app, externalUser } : undefined
+    // A half-identified caller gives a partial owner, which is refused.
+    return app || externalUser ? { app, externalUser } : undefined
   }
 }
 
@@ -101,12 +106,89 @@ describe.each(backends)('conversation owners (%s)', (using) => {
     ).rejects.toBeInstanceOf(ConversationNotFound)
   })
 
-  it('rejects an empty owner and fields the conversation model does not have', async () => {
-    await expect(new Assistant().run('hi', { owner: {} })).rejects.toBeInstanceOf(ImproperlyConfigured)
-    await expect(new Assistant().run('hi', { owner: { tenant: 'x' } })).rejects.toThrow(
-      /'tenant' is not a field of ext\.Conversation/,
+  it('an owner must give a value to every owner field and nothing else (review #7)', async () => {
+    for (const owner of [
+      {},
+      { app: 'shop' },
+      { app: 'shop', externalUser: null },
+      { app: 'shop', externalUser: '' },
+      { app: 'shop', externalUser: undefined },
+      { app: 'shop', externalUser: { in: ['a'] } },
+      { ...ann, tenant: 'x' },
+      { ...ann, id: 'x' },
+      { ...ann, agent: 'other' },
+      { app: 'shop', externalUser__startswith: 'a' },
+    ]) {
+      await expect(new Assistant().run('hi', { owner: owner as any })).rejects.toBeInstanceOf(
+        InvalidConversationOwner,
+      )
+    }
+    expect(await Conversation.objects.count()).toBe(0)
+  })
+
+  it('an unresolved owner never reaches an owner conversation (review #1)', async () => {
+    const mine = await new Assistant().run('hi', { owner: ann })
+    const id = mine.conversationId!
+    // From code: anonymous, or `owner: null`.
+    await expect(new Assistant().run('peek', { conversationId: id })).rejects.toBeInstanceOf(
+      ConversationNotFound,
     )
-    await expect(new Assistant().run('hi', { owner: { app: undefined } })).rejects.toThrow(/undefined/)
+    await expect(new Assistant().run('peek', { conversationId: id, owner: null })).rejects.toBeInstanceOf(
+      ConversationNotFound,
+    )
+    // Over HTTP: no owner headers, or only one of them.
+    expect((await api.post('/agents/assistant/chat', { message: 'peek', conversationId: id })).status).toBe(
+      403,
+    )
+    const half = await api.post(
+      '/agents/assistant/chat',
+      { message: 'peek', conversationId: id },
+      { headers: { 'X-App': 'shop' } },
+    )
+    expect(half.status).toBe(403)
+    expect(
+      (await api.get(`/agents/assistant/conversations/${id}/`, undefined, { headers: { 'X-App': 'shop' } }))
+        .status,
+    ).toBe(403)
+    // Over MCP (the ask tool runs the agent as the anonymous user, without an owner).
+    const ask = agentTool('assistant', Assistant)
+    await expect(
+      ask.execute({ message: 'peek', conversationId: id }, { user: anonymousUser }),
+    ).rejects.toBeInstanceOf(ConversationNotFound)
+    expect((await loadMessages(id)).length).toBe(2)
+  })
+
+  it('a service account that creates owner conversations cannot reach them without the owner (review #1)', async () => {
+    const service = await User.objects.createUser('service', 'service@example.com', 'pw')
+    const mine = await new Assistant().run('hi', { owner: ann, user: service })
+    const conv: any = await Conversation.objects.get({ id: mine.conversationId })
+    expect(conv.userId).toBeNull()
+    await expect(
+      new Assistant().run('peek', { user: service, conversationId: mine.conversationId }),
+    ).rejects.toBeInstanceOf(ConversationNotFound)
+    // A conversation of the service account itself (no owner) is still its own.
+    const own = await new Assistant().run('mine', { user: service, owner: null })
+    api.forceAuthenticate(service)
+    try {
+      const list = await api.get('/agents/assistant/conversations/')
+      expect(list.data.results.map((c: any) => c.id)).toEqual([own.conversationId])
+      expect((await api.get(`/agents/assistant/conversations/${mine.conversationId}/`)).status).toBe(404)
+      expect((await api.delete(`/agents/assistant/conversations/${mine.conversationId}/`)).status).toBe(404)
+    } finally {
+      api.forceAuthenticate(null)
+    }
+  })
+
+  it('needs a conversation model that declares ownerFields', async () => {
+    const declared = (Conversation as any).ownerFields
+    ;(Conversation as any).ownerFields = undefined
+    try {
+      await expect(new Assistant().run('hi', { owner: ann })).rejects.toThrow(/static ownerFields/)
+      ;(Conversation as any).ownerFields = ['id']
+      await expect(new Assistant().run('hi', { owner: ann })).rejects.toBeInstanceOf(ImproperlyConfigured)
+    } finally {
+      ;(Conversation as any).ownerFields = declared
+    }
   })
 
   it('the conversation endpoints use getConversationOwner()', async () => {
@@ -156,6 +238,8 @@ describe.each(backends)('conversation owners (%s)', (using) => {
         owner: ann,
       })
       expect(sent[0]).toMatchObject({ conversationId, owner: ann })
+      await router.create('assistant').enqueue('later', { user: anonymousUser, owner: null })
+      expect(sent[1].owner).toBeNull() // an explicit null is kept, not resolved again by the consumer
       expect(await Conversation.objects.filter({ id: conversationId, ...ann }).count()).toBe(1)
     } finally {
       delete ctx.env.AGENTS_QUEUE

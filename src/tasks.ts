@@ -23,8 +23,8 @@ export interface AgentTaskJob {
   context?: Record<string, unknown>
   /** The job's run id, the same on every attempt: a retry continues what its own attempt saved. */
   runId?: string
-  /** The conversation's owner lookup (`RunOptions.owner`), when not the user. */
-  owner?: ConversationOwner
+  /** The conversation's owner as resolved at enqueue (`RunOptions.owner`); null: the user. */
+  owner?: ConversationOwner | null
 }
 
 /** What the `agents.run` task returns (its `TaskResult.returnValue`). */
@@ -181,7 +181,7 @@ export async function enqueueAsTask(
     runId: crypto.randomUUID(),
     ...(conversationId ? { conversationId } : {}),
     ...(opts.context ? { context: opts.context } : {}),
-    ...(owner ? { owner } : {}),
+    owner: owner ?? null,
   })
   return { conversationId, taskResult, taskResultId: taskResult.id }
 }

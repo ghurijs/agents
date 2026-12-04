@@ -60,14 +60,18 @@ export {
 export {
   ConversationNotFound,
   type ConversationOwner,
+  conversationOwnerFields,
   createConversation,
   getConversation,
+  hasOwner,
+  InvalidConversationOwner,
   lastMessageId,
   loadMessages,
   memoryAvailable,
   ownerLookup,
   saveMessages,
   serializeContent,
+  unownedFilter,
 } from './memory'
 export {
   AbstractConversation,
