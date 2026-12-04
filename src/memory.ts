@@ -90,8 +90,29 @@ function jsonContent(content: unknown): unknown {
   )
 }
 
+/** Id of a conversation's last message (0 when it has none): where a background job's messages will start. */
+export async function lastMessageId(conversationId: string): Promise<number> {
+  const last: any = await Message.objects.filter({ conversation: conversationId }).orderBy('-id').first()
+  return last ? Number(last.pk) : 0
+}
+
 /** Append messages to a conversation and touch its `updatedAt`. */
-export async function saveMessages(conversation: Conversation, messages: ModelMessage[]): Promise<void> {
+export async function saveMessages(
+  conversation: Conversation,
+  messages: ModelMessage[],
+  opts: { runId?: string } = {},
+): Promise<void> {
+  if (!messages.length) return
+  await insertMessages(conversation, messages, opts)
+  await conversation.save({ updateFields: ['updatedAt'] })
+}
+
+/** Insert messages without touching the conversation (`saveMessages()` without `updatedAt`). */
+export async function insertMessages(
+  conversation: Conversation,
+  messages: ModelMessage[],
+  opts: { runId?: string } = {},
+): Promise<void> {
   if (!messages.length) return
   await Message.objects.bulkCreate(
     messages.map(
@@ -100,10 +121,10 @@ export async function saveMessages(conversation: Conversation, messages: ModelMe
           conversationId: String(conversation.pk),
           role: m.role,
           content: jsonContent(m.content),
+          ...(opts.runId ? { runId: opts.runId } : {}),
         } as any),
     ),
   )
-  await conversation.save({ updateFields: ['updatedAt'] })
 }
 
 /** A short title from the first user message. */

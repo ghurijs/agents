@@ -4,7 +4,7 @@
 import { apps, ImproperlyConfigured } from '@ghuri/core'
 import type { Agent, AgentInput } from './agent'
 import { createConversation, memoryAvailable, ownerPk, titleFrom } from './memory'
-import { type EnqueueOptions, loadJobUser } from './queue'
+import { type EnqueueOptions, loadJobUser, runJob } from './queue'
 import { agentsSettings } from './settings'
 
 /** Name of the task that runs queued agents. */
@@ -21,6 +21,8 @@ export interface AgentTaskJob {
   userId: unknown
   conversationId?: string
   context?: Record<string, unknown>
+  /** The job's run id, the same on every attempt: a retry continues what its own attempt saved. */
+  runId?: string
 }
 
 /** What the `agents.run` task returns (its `TaskResult.returnValue`). */
@@ -104,17 +106,7 @@ export function createRegisteredAgent(name: string): Agent {
 /** Run a queued agent job (the body of the `agents.run` task). */
 export async function runAgentJob(job: AgentTaskJob): Promise<AgentTaskReturn> {
   const agent = createRegisteredAgent(job.agent)
-  const user = await loadJobUser(job.userId)
-  const result = await agent.run(job.input, {
-    user,
-    conversationId: job.conversationId ?? null,
-    context: job.context,
-  })
-  return {
-    conversationId: result.conversationId ?? job.conversationId ?? null,
-    text: result.text,
-    finishReason: result.finishReason,
-  }
+  return runJob(agent, job, await loadJobUser(job.userId))
 }
 
 /** The `agents.run` task, defined on first use; undefined when `@ghuri/tasks` is not loaded. */
@@ -183,6 +175,7 @@ export async function enqueueAsTask(
     agent: agent.getName(),
     input,
     userId: ownerPk(opts.user),
+    runId: crypto.randomUUID(),
     ...(conversationId ? { conversationId } : {}),
     ...(opts.context ? { context: opts.context } : {}),
   })

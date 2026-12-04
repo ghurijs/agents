@@ -288,7 +288,9 @@ class Audited extends Agent {
 
 With `AgentsConfig` installed, every run is stored as a `Conversation` (owner, agent name, title, metadata,
 timestamps) with its `Message`s (role + AI SDK content parts — text, tool calls with inputs, tool results and
-errors). Passing `conversationId` loads the history first. Conversations belong to their user: another user's
+errors), saved step by step: a run that fails after a tool ran keeps that tool call and its result in the history
+(continuing does not repeat it), and a run that fails before its first step saves nothing. Passing
+`conversationId` loads the history first. Conversations belong to their user: another user's
 id fails with `ConversationNotFound` (404 over HTTP). Set `memory = false` on an agent (or `run(…, { memory: false })`)
 for stateless runs. `loadMessages()`, `saveMessages()`, `createConversation()` are exported for custom flows.
 
@@ -303,7 +305,7 @@ The conversation's `agent` column is the agent name: the `AgentRouter.register()
 |---|---|
 | `POST <name>/chat` | body `{ message, conversationId? }` (or an AI SDK `useChat` body with `messages`). JSON `{ conversationId, text, toolCalls, usage, finishReason }`, or **SSE** in the AI SDK UI message stream format with `Accept: text/event-stream` or `?stream=1`. |
 | `GET <name>/conversations/` | the user's conversations `{ count, results }` (`?limit=&offset=`). |
-| `GET <name>/conversations/<id>/` | one conversation with its messages (owner only). |
+| `GET <name>/conversations/<id>/` | one conversation with its messages (owner only); `?after=<message id>` returns only the messages saved since (a client that lost its stream catches up). |
 | `DELETE <name>/conversations/<id>/` | delete it (owner only). |
 
 When the model can't be used (provider package missing, no API key, no Workers AI binding) the chat answers
@@ -334,7 +336,8 @@ const { messages, sendMessage, status } = useChat({
 ```
 
 Programmatically: `const s = await agent.stream(input, { user })` → `s.toUIMessageStreamResponse()`,
-`s.toUIMessageStream()`, `s.textStream`, `await s.done` (final `AgentRunResult`).
+`s.toUIMessageStream()`, `s.textStream`, `await s.done` (final `AgentRunResult`; rejects with the provider's error —
+rate limit, overload, bad request — when the stream fails).
 
 ## 9. MCP server
 
@@ -438,8 +441,9 @@ taskResult.returnValue                     // { conversationId, text, finishReas
 ```
 
 The task reloads the user (`AUTH_USER_MODEL`), runs the agent and stores the result in the conversation (created
-up front so you can poll `GET …/conversations/<id>/`). A failing run is tried 3 times; messages are saved only
-when a run finishes, so retries do not duplicate them. Agents are found by the name they were registered with on
+up front so you can poll `GET …/conversations/<id>/`). A failing run is tried 3 times; a retry continues after the steps
+its own failed attempt saved (messages carry the job's `runId`), so it neither duplicates the input nor repeats
+tool calls that already ran. Agents are found by the name they were registered with on
 an `AgentRouter` (or `registerAgent(name, AgentClass)`). `AGENTS.TASK` sets the task's `backend`, `queueName` and
 `priority`.
 

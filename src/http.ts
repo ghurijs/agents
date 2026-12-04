@@ -211,7 +211,11 @@ export class ConversationListView extends AgentBaseView {
   }
 }
 
-/** `GET / DELETE <name>/conversations/<id>/` — one conversation with its messages (owner only). */
+/**
+ * `GET / DELETE <name>/conversations/<id>/` — one conversation with its messages (owner only). `?after=<message id>`
+ * returns only the messages saved after that one: a client that lost its stream reads what the run saved since
+ * (messages are saved step by step).
+ */
 export class ConversationDetailView extends AgentBaseView {
   protected async conversation(request: APIRequest, id: string): Promise<any> {
     this.requireMemory()
@@ -226,7 +230,11 @@ export class ConversationDetailView extends AgentBaseView {
 
   async get(request: APIRequest, kwargs: Record<string, any>): Promise<APIResponse> {
     const conv = await this.conversation(request, String(kwargs.id))
-    const rows: any[] = await Message.objects.filter({ conversation: String(conv.pk) }).orderBy('id')
+    const after = request.queryParams.get('after')
+    if (after !== null && !/^\d+$/.test(after)) throw new RestValidationError({ after: ['A message id.'] })
+    const rows: any[] = await Message.objects
+      .filter({ conversation: String(conv.pk), ...(after !== null ? { id__gt: Number(after) } : {}) })
+      .orderBy('id')
     return new APIResponse({
       ...conversationJSON(conv),
       messages: rows.map((m) => ({ id: m.pk, role: m.role, content: m.content, createdAt: m.createdAt })),

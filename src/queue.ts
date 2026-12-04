@@ -10,7 +10,8 @@ import {
 import type { Agent, AgentInput } from './agent'
 import { captureCarried, restoreCarried } from './carry'
 import { UsageLimitExceeded } from './errors'
-import { createConversation, memoryAvailable, ownerPk, titleFrom } from './memory'
+import { createConversation, lastMessageId, memoryAvailable, ownerPk, titleFrom } from './memory'
+import { Message } from './models'
 import { agentsSettings } from './settings'
 
 /** Message body sent to the queue by `enqueue()`. */
@@ -22,6 +23,8 @@ export interface AgentJob {
   userId: unknown
   conversationId?: string
   context?: Record<string, unknown>
+  /** The job's run id, the same on every attempt: written on the messages it saves (see `runJob()`). */
+  runId?: string
   /**
    * Request context to restore around the run (`captureContext()` of `@ghuri/core`, e.g. `{ tenant: '42' }`).
    * Left out when there is nothing to carry.
@@ -66,12 +69,80 @@ export async function enqueueRun(
     agent: agent.getName(),
     input,
     userId: ownerPk(opts.user),
+    runId: crypto.randomUUID(),
     ...(conversationId ? { conversationId } : {}),
     ...(opts.context ? { context: opts.context } : {}),
     ...(Object.keys(carried).length ? { carried } : {}),
   }
   await queue.send(job)
   return { conversationId }
+}
+
+/** What a background run of `runJob()` returns. */
+export interface JobRunResult {
+  conversationId: string | null
+  text: string
+  finishReason: string
+}
+
+function textOf(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.map((p: any) => (p?.type === 'text' ? p.text : '')).join('')
+}
+
+/**
+ * Run a background job (queue consumer, `agents.run` task). Every attempt saves its messages with the job's
+ * `runId`, step by step. A retry whose earlier attempt saved some steps continues from them (no input sent again,
+ * no tool call repeated); when that attempt already answered, its answer is returned without calling the model. A
+ * retry whose saved steps were followed by other messages (the user went on chatting) does not run again.
+ */
+export async function runJob(
+  agent: Agent,
+  job: { input: AgentInput; conversationId?: string; context?: Record<string, unknown>; runId?: string },
+  user: RequestUser,
+): Promise<JobRunResult> {
+  const conversationId = job.conversationId ?? null
+  let input = job.input
+  if (conversationId && job.runId && memoryAvailable()) {
+    const own: any = await Message.objects
+      .filter({ conversation: conversationId, runId: job.runId })
+      .orderBy('-id')
+      .first()
+    if (own) {
+      const content = typeof own.content === 'string' ? safeParse(own.content) : own.content
+      const parts: any[] = Array.isArray(content) ? content : []
+      if (own.role === 'assistant' && !parts.some((p) => p?.type === 'tool-call')) {
+        return { conversationId, text: textOf(content), finishReason: 'stop' }
+      }
+      if ((await lastMessageId(conversationId)) !== Number(own.pk)) {
+        console.warn(
+          `[ghuri.agents] background run ${job.runId} is not retried: conversation ${conversationId} went on after its saved steps.`,
+        )
+        return { conversationId, text: '', finishReason: 'other' }
+      }
+      input = []
+    }
+  }
+  const result = await agent.run(input, {
+    user,
+    conversationId,
+    context: job.context,
+    ...(job.runId ? { runId: job.runId } : {}),
+  })
+  return {
+    conversationId: result.conversationId ?? conversationId,
+    text: result.text,
+    finishReason: result.finishReason,
+  }
+}
+
+function safeParse(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return text
+  }
 }
 
 /** Load the user a queued run acts for (`AUTH_USER_MODEL`); anonymous when `userId` is null. */
@@ -95,12 +166,7 @@ export function consumeAgentQueue(queue: string, create: (name: string) => Agent
       try {
         const agent = create(job.agent)
         await restoreCarried(job.carried, async () => {
-          const user = await loadJobUser(job.userId)
-          await agent.run(job.input, {
-            user,
-            conversationId: job.conversationId ?? null,
-            context: job.context,
-          })
+          await runJob(agent, job, await loadJobUser(job.userId))
         })
         msg.ack()
       } catch (err) {

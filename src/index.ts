@@ -113,7 +113,9 @@ export {
   consumeAgentQueue,
   type EnqueueOptions,
   enqueueRun,
+  type JobRunResult,
   loadJobUser,
+  runJob,
 } from './queue'
 export { type AgentsSettings, agentsSettings, type ProviderConfig } from './settings'
 export {
