@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.8
 
 - Prompt-cache writes, per-step usage and cost (#15). `AgentRunResult.stepUsage` lists every model call
   (`{ step, model, usage, finishReason, cost }`) and `result.cost` sums them. `AGENTS.PRICES` prices models in
