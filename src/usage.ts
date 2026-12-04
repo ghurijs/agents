@@ -65,7 +65,10 @@ export interface UsageWindow {
 export interface UsageTokens {
   inputTokens: number
   outputTokens: number
+  /** Input tokens read from the prompt cache. */
   cachedInputTokens: number
+  /** Input tokens written to the prompt cache. */
+  cacheWriteTokens: number
   totalTokens: number
 }
 
@@ -85,6 +88,8 @@ export interface UsageRecordedArgs {
   user: RequestUser
   subjects: UsageSubject[]
   tokens: UsageTokens
+  /** The run's cost in US dollars at `AGENTS.PRICES` (null without a price for the model). */
+  cost: number | null
 }
 
 /**
@@ -288,6 +293,7 @@ export function usageTokens(usage: LanguageModelUsage | undefined): UsageTokens 
     inputTokens,
     outputTokens,
     cachedInputTokens: count(usage?.inputTokenDetails?.cacheReadTokens),
+    cacheWriteTokens: count(usage?.inputTokenDetails?.cacheWriteTokens),
     totalTokens: total || inputTokens + outputTokens,
   }
 }
@@ -303,6 +309,7 @@ export async function recordUsage(
   user: RequestUser,
   subjects: UsageSubject[],
   usage: LanguageModelUsage | undefined,
+  cost: number | null = null,
 ): Promise<void> {
   if (!subjects.length || !memoryAvailable()) return
   const tokens = usageTokens(usage)
@@ -321,6 +328,7 @@ export async function recordUsage(
       inputTokens: F('inputTokens').add(tokens.inputTokens),
       outputTokens: F('outputTokens').add(tokens.outputTokens),
       cachedInputTokens: F('cachedInputTokens').add(tokens.cachedInputTokens),
+      cacheWriteTokens: F('cacheWriteTokens').add(tokens.cacheWriteTokens),
       totalTokens: F('totalTokens').add(tokens.totalTokens),
       runs: F('runs').add(1),
       updatedAt: now,
@@ -336,7 +344,7 @@ export async function recordUsage(
     }
     return
   }
-  await sendRobust(usageRecorded, agent, { agent, user, subjects, tokens })
+  await sendRobust(usageRecorded, agent, { agent, user, subjects, tokens, cost })
 }
 
 async function insertMissing(

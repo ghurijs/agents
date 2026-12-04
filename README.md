@@ -272,6 +272,30 @@ Instructions may depend on the run:
 instructions = (ctx: AgentRunContext) => `You help ${ctx.user.username}. Today is ${new Date().toDateString()}.`
 ```
 
+Instructions may also be AI SDK system messages, which carry `providerOptions`. On Anthropic, a cache breakpoint
+on the (static) instructions caches the tools and instructions once for every conversation of the agent:
+
+```ts
+instructions = {
+  role: 'system',
+  content: 'You help customers with their orders.',
+  providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } },
+}
+```
+
+`result.stepUsage` has the usage of every model call (`inputTokenDetails.cacheReadTokens` / `cacheWriteTokens`
+included) and its `cost`; `result.cost` is the run's cost at `AGENTS.PRICES`:
+
+```ts
+AGENTS: {
+  PRICES: {
+    'anthropic:claude-haiku-4-5': { input: 1, output: 5, cachedInput: 0.1, cacheWrite: 1.25 },   // $ per 1M tokens
+    'anthropic:claude-sonnet-4-5': { input: 3, output: 15, cachedInput: 0.3, cacheWrite: 3.75,
+                                     above: { tokens: 200_000, input: 6, output: 22.5 } },        // long context
+  },
+}
+```
+
 Hooks:
 
 ```ts
@@ -463,8 +487,9 @@ tenant that enqueued it.
 
 `runFinished` (a signal) is sent after every run with `agent`, `context`, `model`, `result` or `error` and
 `durationMs`; receivers that throw never fail the run. With `AGENTS.TRACE_RUNS: true` each run is also saved as a
-`Run` (table `agents_run`, migration `0002_run`): model, conversation, user, status, steps, tokens, tool calls,
-carried context, error and duration. `{ messages: true }` also stores the messages (prompts and answers).
+`Run` (table `agents_run`, migration `0002_run`): model, conversation, user, status, steps, tokens (cache reads and
+writes included), cost and per-step usage (`AGENTS.PRICES`), tool calls, carried context, error and duration. A
+failed run records the usage of the steps that finished. `{ messages: true }` also stores the messages (prompts and answers).
 
 ### Usage limits
 
@@ -560,6 +585,7 @@ AGENTS: {
   QUEUE_BINDING: 'AGENTS_QUEUE',                           // 'queue' mode producer binding (selects 'queue')
   TRACE_RUNS: false,                                       // true / { messages: true }: save a Run per run
   USAGE_LIMITS: { user: { day: 200_000 } },                // token budgets (user / tenant / anon); off by default
+  PRICES: { 'anthropic:claude-haiku-4-5': { input: 1, output: 5, cachedInput: 0.1, cacheWrite: 1.25 } },
 }
 ```
 

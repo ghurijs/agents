@@ -22,8 +22,9 @@ let callSeq = 0
  * A scripted AI SDK mock model: every `doGenerate` / `doStream` call plays the next step. After the script
  * ends it answers 'done'.
  */
-export function scriptedModel(steps: ScriptStep[]) {
+export function scriptedModel(steps: ScriptStep[], opts: { usage?: (step: number) => any } = {}) {
   let i = 0
+  const usageOf = () => opts.usage?.(i - 1) ?? usage
   const next = (prompt: any[]) => {
     const step = steps[i++] ?? [{ type: 'text', text: 'done' }]
     const parts = typeof step === 'function' ? step(prompt) : step
@@ -57,7 +58,7 @@ export function scriptedModel(steps: ScriptStep[]) {
       return {
         content: content.filter((c: any) => c.type !== 'error'),
         finishReason,
-        usage,
+        usage: usageOf(),
         warnings: [],
       } as any
     },
@@ -72,7 +73,7 @@ export function scriptedModel(steps: ScriptStep[]) {
           chunks.push({ type: 'text-end', id })
         } else chunks.push(c)
       })
-      chunks.push({ type: 'finish', finishReason, usage })
+      chunks.push({ type: 'finish', finishReason, usage: usageOf() })
       return {
         stream: new ReadableStream({
           start(controller) {

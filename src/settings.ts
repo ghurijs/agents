@@ -2,6 +2,7 @@ import { tryGetContext } from '@ghuri/core'
 import type { AuthenticationClass, PermissionClass } from '@ghuri/rest'
 import { IsAuthenticated } from '@ghuri/rest'
 import type { LanguageModel } from 'ai'
+import type { PricesSetting } from './pricing'
 import type { ProviderContext } from './providers'
 import type { UsageLimitsSetting } from './usage'
 
@@ -67,6 +68,14 @@ export interface AgentsSettings {
    * of the subject for every scope. Only the scopes named are counted. Off when unset.
    */
   USAGE_LIMITS?: UsageLimitsSetting
+  /**
+   * Model prices in US dollars per million tokens, by `'<provider>:<model-id>'` (or bare model id):
+   * `{ 'anthropic:claude-haiku-4-5': { input: 1, output: 5, cachedInput: 0.1, cacheWrite: 1.25 } }`, with optional
+   * long-context rates (`above: { tokens: 200_000, input: 2, … }`), or a function `(model, usage) => dollars`. Every
+   * model call (step) is priced: `result.cost`, `result.stepUsage[].cost`, `Run.cost`, `runFinished` and
+   * `usageRecorded` carry it.
+   */
+  PRICES?: PricesSetting
 }
 
 declare module '@ghuri/core' {

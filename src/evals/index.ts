@@ -4,6 +4,7 @@
 
 import { generateText, type LanguageModel, type LanguageModelUsage } from 'ai'
 import type { Agent, AgentRunResult, RunOptions, ToolCallRecord } from '../agent'
+import { callCost, type ModelPrice, priceOf } from '../pricing'
 import { resolveModel } from '../providers'
 import { describeTool } from '../tools/shaping'
 import type { AgentTool, JSONSchema } from '../tools/types'
@@ -45,13 +46,7 @@ export interface EvalCheck {
   run(ctx: CheckContext): CheckResult | boolean | Promise<CheckResult | boolean>
 }
 
-/** Price of a model in US dollars per million tokens. */
-export interface ModelPrice {
-  input: number
-  output: number
-  /** Cache reads; defaults to `input`. */
-  cachedInput?: number
-}
+export type { ModelPrice }
 
 export interface EvalSuite<A extends Agent = Agent> {
   name: string
@@ -89,7 +84,9 @@ export interface EvalAttempt {
   inputTokens: number
   outputTokens: number
   cachedInputTokens: number
-  /** US dollars, when `prices` has the model. */
+  /** Input tokens written to the prompt cache. */
+  cacheWriteTokens: number
+  /** US dollars, when `prices` has the model (each model call priced on its own). */
   cost: number | null
   durationMs: number
 }
@@ -102,6 +99,7 @@ export interface EvalModelSummary {
   inputTokens: number
   outputTokens: number
   cachedInputTokens: number
+  cacheWriteTokens: number
   /** Total US dollars, `null` without a price for the model. */
   cost: number | null
   /** Dollars per passed attempt (`null` without a price or when nothing passed). */
@@ -322,19 +320,37 @@ function tokens(n: number | undefined): number {
   return typeof n === 'number' && Number.isFinite(n) ? n : 0
 }
 
-/** Cost in dollars of `usage` at `price` (per million tokens). */
+/** Cost in dollars of `usage` at `price` (per million tokens), as if it were one model call. */
 export function costOf(
-  usage: Pick<EvalAttempt, 'inputTokens' | 'outputTokens' | 'cachedInputTokens'>,
+  usage: Pick<EvalAttempt, 'inputTokens' | 'outputTokens' | 'cachedInputTokens'> & {
+    cacheWriteTokens?: number
+  },
+  price?: ModelPrice,
+): number | null {
+  const cacheWrite = usage.cacheWriteTokens ?? 0
+  return callCost(
+    {
+      inputTokens: usage.inputTokens,
+      inputTokenDetails: {
+        noCacheTokens: Math.max(0, usage.inputTokens - usage.cachedInputTokens - cacheWrite),
+        cacheReadTokens: usage.cachedInputTokens,
+        cacheWriteTokens: cacheWrite,
+      },
+      outputTokens: usage.outputTokens,
+    },
+    price,
+  )
+}
+
+/** Cost of a run at `price`: every model call priced on its own (long-context rates apply per call). */
+function runCost(
+  result: AgentRunResult | undefined,
+  counts: Parameters<typeof costOf>[0],
   price?: ModelPrice,
 ): number | null {
   if (!price) return null
-  const uncached = Math.max(0, usage.inputTokens - usage.cachedInputTokens)
-  return (
-    (uncached * price.input +
-      usage.cachedInputTokens * (price.cachedInput ?? price.input) +
-      usage.outputTokens * price.output) /
-    1_000_000
-  )
+  if (!result?.stepUsage?.length) return costOf(counts, price)
+  return result.stepUsage.reduce((sum, s) => sum + (callCost(s.usage, price) ?? 0), 0)
 }
 
 function createAgent<A extends Agent>(factory: EvalSuite<A>['agent']): A {
@@ -354,6 +370,7 @@ function summarize(model: string, attempts: EvalAttempt[]): EvalModelSummary {
     inputTokens: attempts.reduce((s, a) => s + a.inputTokens, 0),
     outputTokens: attempts.reduce((s, a) => s + a.outputTokens, 0),
     cachedInputTokens: attempts.reduce((s, a) => s + a.cachedInputTokens, 0),
+    cacheWriteTokens: attempts.reduce((s, a) => s + a.cacheWriteTokens, 0),
     cost,
     costPerPass: cost !== null && passed ? cost / passed : null,
     avgDurationMs: attempts.length ? attempts.reduce((s, a) => s + a.durationMs, 0) / attempts.length : 0,
@@ -419,6 +436,7 @@ export async function runEval<A extends Agent>(
           inputTokens: tokens(usage.inputTokens),
           outputTokens: tokens(usage.outputTokens),
           cachedInputTokens: tokens(usage.inputTokenDetails?.cacheReadTokens),
+          cacheWriteTokens: tokens(usage.inputTokenDetails?.cacheWriteTokens),
         }
         const a: EvalAttempt = {
           case: c.name,
@@ -435,7 +453,7 @@ export async function runEval<A extends Agent>(
           })),
           steps: result?.steps ?? 0,
           ...counts,
-          cost: costOf(counts, suite.prices?.[label]),
+          cost: runCost(result, counts, priceOf(label, suite.prices)),
           durationMs,
         }
         attempts.push(a)
