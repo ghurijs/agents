@@ -10,7 +10,14 @@ import {
 import type { Agent, AgentInput } from './agent'
 import { captureCarried, restoreCarried } from './carry'
 import { UsageLimitExceeded } from './errors'
-import { createConversation, lastMessageId, memoryAvailable, ownerPk, titleFrom } from './memory'
+import {
+  type ConversationOwner,
+  createConversation,
+  lastMessageId,
+  memoryAvailable,
+  ownerPk,
+  titleFrom,
+} from './memory'
 import { Message } from './models'
 import { agentsSettings } from './settings'
 
@@ -25,6 +32,8 @@ export interface AgentJob {
   context?: Record<string, unknown>
   /** The job's run id, the same on every attempt: written on the messages it saves (see `runJob()`). */
   runId?: string
+  /** The conversation's owner lookup (`RunOptions.owner`); null: the user. */
+  owner?: ConversationOwner | null
   /**
    * Request context to restore around the run (`captureContext()` of `@ghuri/core`, e.g. `{ tenant: '42' }`).
    * Left out when there is nothing to carry.
@@ -40,6 +49,8 @@ export interface EnqueueOptions {
   /** Queue producer binding (default `AGENTS.QUEUE_BINDING`, else `'AGENTS_QUEUE'`). */
   binding?: string
   context?: Record<string, unknown>
+  /** Who owns the conversation when it is not the user (see `RunOptions.owner`). */
+  owner?: ConversationOwner | null
 }
 
 /**
@@ -58,9 +69,10 @@ export async function enqueueRun(
       `Queue producer binding '${name}' not found: add it to wrangler.jsonc ("queues": { "producers": [...] }) or set AGENTS.QUEUE_BINDING.`,
     )
   }
+  const owner = await agent.resolveOwner(opts.user ?? anonymousUser, opts)
   let conversationId = opts.conversationId ?? undefined
   if (!conversationId && agent.memory !== false && memoryAvailable()) {
-    const conv = await createConversation(agent.getName(), opts.user, { title: titleFrom(input) })
+    const conv = await createConversation(agent.getName(), opts.user, { title: titleFrom(input), owner })
     conversationId = String(conv.pk)
   }
   const carried = captureCarried()
@@ -72,6 +84,7 @@ export async function enqueueRun(
     runId: crypto.randomUUID(),
     ...(conversationId ? { conversationId } : {}),
     ...(opts.context ? { context: opts.context } : {}),
+    ...(owner ? { owner } : {}),
     ...(Object.keys(carried).length ? { carried } : {}),
   }
   await queue.send(job)
@@ -99,7 +112,13 @@ function textOf(content: unknown): string {
  */
 export async function runJob(
   agent: Agent,
-  job: { input: AgentInput; conversationId?: string; context?: Record<string, unknown>; runId?: string },
+  job: {
+    input: AgentInput
+    conversationId?: string
+    context?: Record<string, unknown>
+    runId?: string
+    owner?: ConversationOwner | null
+  },
   user: RequestUser,
 ): Promise<JobRunResult> {
   const conversationId = job.conversationId ?? null
@@ -129,6 +148,8 @@ export async function runJob(
     conversationId,
     context: job.context,
     ...(job.runId ? { runId: job.runId } : {}),
+    // Enqueued with an owner: the same one (no request here for `getConversationOwner()` to look at).
+    ...(job.owner ? { owner: job.owner } : {}),
   })
   return {
     conversationId: result.conversationId ?? conversationId,

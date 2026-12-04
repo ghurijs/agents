@@ -59,11 +59,13 @@ export {
 } from './mcp'
 export {
   ConversationNotFound,
+  type ConversationOwner,
   createConversation,
   getConversation,
   lastMessageId,
   loadMessages,
   memoryAvailable,
+  ownerLookup,
   saveMessages,
   serializeContent,
 } from './memory'

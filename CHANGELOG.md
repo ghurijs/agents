@@ -24,6 +24,13 @@
   prompt-cache hits. Saved history now loads back byte for byte. Read the parsed content with `message.parts()` or
   `message.toModelMessage()` (`loadMessages()` and the conversation API already do); `serializeContent()` and
   `parseContent()` are exported.
+- Conversations owned by something other than the auth user (#17), for services whose users are another product's
+  users: `run()` / `stream()` / `enqueue()` take `owner`, field values of the conversation model
+  (`AGENTS.CONVERSATION_MODEL`, e.g. `{ app: 'shop', externalUser: '42' }`). New conversations get them and a
+  `conversationId` must match them (else `ConversationNotFound`). `Agent.getConversationOwner(user, request)` returns
+  the owner when none is passed, which the chat, conversation and MCP endpoints use. Background jobs carry the
+  owner. An empty owner or a field the model lacks is `ImproperlyConfigured`. `getConversation()` /
+  `createConversation()` take `{ owner }`; `ownerLookup()` and `ConversationOwner` are exported.
 - Messages are saved step by step (#14): the input with the first step's messages, then each finished step (an
   assistant message and its tool results). A run that fails after a tool ran keeps the executed tool call in the
   history, so continuing the conversation does not repeat it; a run that fails before its first step saves nothing.

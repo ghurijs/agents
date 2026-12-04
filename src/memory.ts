@@ -1,4 +1,4 @@
-import { apps, type RequestUser } from '@ghuri/core'
+import { apps, ImproperlyConfigured, type RequestUser } from '@ghuri/core'
 import type { ModelMessage } from 'ai'
 import { ToolError } from './errors'
 import { type Conversation, getConversationModel, Message } from './models'
@@ -19,6 +19,36 @@ export function memoryAvailable(): boolean {
   }
 }
 
+/**
+ * Who owns a conversation when it is not (only) the auth user: field values of the conversation model
+ * (`AGENTS.CONVERSATION_MODEL`), e.g. `{ app: 'shop', externalUser: '42' }`. Conversations are created with them and
+ * found only by them.
+ */
+export type ConversationOwner = Record<string, unknown>
+
+/** Check an owner lookup against the conversation model: a non-empty object of its fields, no `undefined`. */
+export function ownerLookup(owner: ConversationOwner): ConversationOwner {
+  const model = getConversationModel()
+  if (!owner || typeof owner !== 'object' || Array.isArray(owner) || !Object.keys(owner).length) {
+    throw new ImproperlyConfigured(
+      'A conversation owner must name at least one field of the conversation model (an empty owner matches every conversation).',
+    )
+  }
+  for (const [key, value] of Object.entries(owner)) {
+    if (value === undefined) {
+      throw new ImproperlyConfigured(`Conversation owner field '${key}' is undefined.`)
+    }
+    try {
+      model._meta.getField(key.split('__')[0])
+    } catch {
+      throw new ImproperlyConfigured(
+        `Conversation owner field '${key}' is not a field of ${model._meta.label} (set AGENTS.CONVERSATION_MODEL to a model with it).`,
+      )
+    }
+  }
+  return owner
+}
+
 /** `user.pk` for authenticated users, otherwise null (anonymous conversations have no owner). */
 export function ownerPk(user: RequestUser | null | undefined): unknown {
   return user?.isAuthenticated ? user.pk : null
@@ -34,37 +64,43 @@ export function isOwner(conversation: Conversation, user: RequestUser | null | u
 
 /**
  * A user's conversation with `agent`, or `ConversationNotFound`. Reads `AGENTS.CONVERSATION_MODEL`, so a
- * tenant-scoped conversation model only finds the current tenant's conversations.
+ * tenant-scoped conversation model only finds the current tenant's conversations. With `owner`, the conversation
+ * must have those field values instead of belonging to `user`.
  */
 export async function getConversation(
   agent: string,
   id: string,
   user: RequestUser | null | undefined,
+  opts: { owner?: ConversationOwner | null } = {},
 ): Promise<Conversation> {
+  const owner = opts.owner ? ownerLookup(opts.owner) : null
   let conv: Conversation | null = null
   try {
     conv = (await getConversationModel()
-      .objects.filter({ id: String(id), agent })
+      .objects.filter({ id: String(id), agent, ...(owner ?? {}) })
       .first()) as Conversation | null
   } catch {
     conv = null
   }
-  if (!conv || !isOwner(conv, user)) throw new ConversationNotFound(`Conversation '${id}' not found.`)
+  if (!conv || (!owner && !isOwner(conv, user)))
+    throw new ConversationNotFound(`Conversation '${id}' not found.`)
   return conv
 }
 
-/** Start a conversation owned by `user`. */
+/** Start a conversation owned by `user` (and by `owner`'s field values, when given). */
 export async function createConversation(
   agent: string,
   user: RequestUser | null | undefined,
-  opts: { title?: string; metadata?: Record<string, unknown> } = {},
+  opts: { title?: string; metadata?: Record<string, unknown>; owner?: ConversationOwner | null } = {},
 ): Promise<Conversation> {
   const pk = ownerPk(user)
+  const owner = opts.owner ? ownerLookup(opts.owner) : null
   return getConversationModel().objects.create({
     agent,
     title: (opts.title ?? '').slice(0, 200),
     metadata: opts.metadata ?? {},
     ...(pk !== null ? { userId: pk } : {}),
+    ...(owner ?? {}),
   } as any) as Promise<Conversation>
 }
 

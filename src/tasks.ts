@@ -1,9 +1,9 @@
 // Background runs on @ghuri/tasks, without depending on it: when @ghuri/tasks is loaded it publishes `task()` and
 // `getTask()` on `globalThis[Symbol.for('ghuri.tasks.interop')]`, and agents define the `agents.run` task through
 // that. On Workers a dynamic import of a package that is not installed breaks the bundle, so there is no import.
-import { apps, ImproperlyConfigured } from '@ghuri/core'
+import { anonymousUser, apps, ImproperlyConfigured } from '@ghuri/core'
 import type { Agent, AgentInput } from './agent'
-import { createConversation, memoryAvailable, ownerPk, titleFrom } from './memory'
+import { type ConversationOwner, createConversation, memoryAvailable, ownerPk, titleFrom } from './memory'
 import { type EnqueueOptions, loadJobUser, runJob } from './queue'
 import { agentsSettings } from './settings'
 
@@ -23,6 +23,8 @@ export interface AgentTaskJob {
   context?: Record<string, unknown>
   /** The job's run id, the same on every attempt: a retry continues what its own attempt saved. */
   runId?: string
+  /** The conversation's owner lookup (`RunOptions.owner`), when not the user. */
+  owner?: ConversationOwner
 }
 
 /** What the `agents.run` task returns (its `TaskResult.returnValue`). */
@@ -160,9 +162,10 @@ export async function enqueueAsTask(
 ): Promise<{ conversationId?: string; taskResult: AgentTaskResult; taskResultId: string }> {
   const t = agentRunTask()
   if (!t) throw new ImproperlyConfigured('@ghuri/tasks is not loaded.')
+  const owner = await agent.resolveOwner(opts.user ?? anonymousUser, opts)
   let conversationId = opts.conversationId ?? undefined
   if (!conversationId && agent.memory !== false && memoryAvailable()) {
-    const conv = await createConversation(agent.getName(), opts.user, { title: titleFrom(input) })
+    const conv = await createConversation(agent.getName(), opts.user, { title: titleFrom(input), owner })
     conversationId = String(conv.pk)
   }
   const options = agentsSettings().TASK ?? {}
@@ -178,6 +181,7 @@ export async function enqueueAsTask(
     runId: crypto.randomUUID(),
     ...(conversationId ? { conversationId } : {}),
     ...(opts.context ? { context: opts.context } : {}),
+    ...(owner ? { owner } : {}),
   })
   return { conversationId, taskResult, taskResultId: taskResult.id }
 }

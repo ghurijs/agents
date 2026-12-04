@@ -322,6 +322,23 @@ for stateless runs. `loadMessages()`, `saveMessages()`, `createConversation()` a
 replayed history serializes byte for byte like the original, which Anthropic's signed thinking blocks and prompt
 caching need. Use `message.parts()` / `message.toModelMessage()` to read it.
 
+When the people talking to an agent are not `auth.User`s — say, another product's users, known by external ids —
+swap in a conversation model with owner columns and pass `owner` (field values of that model) instead of a user;
+conversations are created with them and found only by them:
+
+```ts
+class Conversation extends Model({ ...conversationFields, app: new CharField({ maxLength: 50 }),
+                                   externalUser: new CharField({ maxLength: 100 }) }) { … }
+// AGENTS: { CONVERSATION_MODEL: 'myapp.Conversation' }
+
+await agent.run('Hi', { owner: { app: 'shop', externalUser: '42' }, conversationId })
+
+class Assistant extends Agent {
+  // used by run(), the chat / conversation endpoints and MCP when no `owner` is passed
+  getConversationOwner(user, request) { return { app: request?.auth?.app, externalUser: request?.header('x-user') } }
+}
+```
+
 The conversation's `agent` column is the agent name: the `AgentRouter.register()` name over HTTP/MCP, otherwise
 `static agentName` (falling back to the class name — set `agentName` explicitly, minifiers rename classes).
 
