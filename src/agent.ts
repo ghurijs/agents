@@ -227,13 +227,23 @@ export class MessageRecorder {
   }
 }
 
-/** The messages of a step cut off by a provider error: tool calls and tool results only, no partial text. */
-function withoutPartialText(messages: ReadonlyArray<ModelMessage>): ModelMessage[] {
+/**
+ * The messages of a step cut off by a provider error: the tool calls that ran and their results, nothing else (no
+ * partial text, and no tool call without a result, which would make the history invalid for the next request).
+ */
+export function withoutPartialText(messages: ReadonlyArray<ModelMessage>): ModelMessage[] {
+  const answered = new Set<string>()
+  for (const m of messages) {
+    if (m.role !== 'tool' || !Array.isArray(m.content)) continue
+    for (const p of m.content as any[]) {
+      if (p?.type === 'tool-result' || p?.type === 'tool-error') answered.add(p.toolCallId)
+    }
+  }
   const out: ModelMessage[] = []
   for (const m of messages) {
     if (m.role === 'tool') out.push(m)
     else if (m.role === 'assistant' && Array.isArray(m.content)) {
-      const calls = m.content.filter((p: any) => p?.type === 'tool-call')
+      const calls = m.content.filter((p: any) => p?.type === 'tool-call' && answered.has(p.toolCallId))
       if (calls.length) out.push({ ...m, content: calls } as ModelMessage)
     }
   }
@@ -676,6 +686,10 @@ export class Agent {
       res = await generateText(this.callSettings(p) as any)
     } catch (err) {
       throw await this.fail(p, err)
+    }
+    // A provider error the model call reported as its finish reason: the run failed, like a stream ending in error.
+    if (res.finishReason === 'error') {
+      throw await this.fail(p, new AgentError('The model call ended with an error (finish reason "error").'))
     }
     return this.finish(p, {
       text: res.text,

@@ -292,6 +292,34 @@ for (const using of backends) {
       expect(await loadMessages(s2.conversationId!)).toEqual([]) // nothing happened: nothing saved
     })
 
+    it('a cut-off step does not save a tool call that never ran (re-review #1)', async () => {
+      const alice = await makeUser('alice')
+      const seen = { calls: 0 }
+      const cutOff = [
+        { type: 'tool-call' as const, toolName: 'write', input: { text: 'x' }, toolCallId: 'call_cut' },
+        { type: 'error' as const, error: new Error('overloaded') },
+      ]
+      // Streaming: a tool-call chunk, then an error chunk.
+      const Streamed = writer([cutOff], seen)
+      const s = await new Streamed().stream('note', { user: alice })
+      for await (const _ of s.textStream) {
+        // drain
+      }
+      await expect(s.done).rejects.toThrow('overloaded')
+      // run(): the model call returns the tool call with finish reason 'error'; the run fails too.
+      const Generated = writer([cutOff], seen)
+      await expect(
+        new Generated().run('note', { user: alice, conversationId: s.conversationId }),
+      ).rejects.toThrow(/finish reason "error"/)
+      expect(seen.calls).toBe(0)
+      expect(await loadMessages(s.conversationId!)).toEqual([])
+      // The conversation stays usable.
+      const Next = writer([[{ type: 'text', text: 'Fine.' }]], seen)
+      expect((await new Next().run('again', { user: alice, conversationId: s.conversationId })).text).toBe(
+        'Fine.',
+      )
+    })
+
     it('an error a stream retry recovered from does not fail the run (review #6)', async () => {
       const alice = await makeUser('alice')
       let after = 0
