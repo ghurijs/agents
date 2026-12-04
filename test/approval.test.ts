@@ -320,6 +320,42 @@ for (const using of backends) {
       expect(transfers).toEqual([500])
     })
 
+    it('a request stalled past ORPHAN_CLAIM_MS cannot take over a claim whose decision was saved (re-check)', async () => {
+      transfers.length = 0
+      let release: () => void = () => {}
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      let reached: () => void = () => {}
+      const stalled = new Promise<void>((resolve) => {
+        reached = resolve
+      })
+      class Stalling extends bank({ amount: 500 }) {
+        static override agentName = 'bank'
+        // A slow hook (or tool loading): the run read the history, then waits here before claiming.
+        override async beforeRun() {
+          reached()
+          await gate
+        }
+      }
+      const Bank = bank({ amount: 500 })
+      const r = await new Bank().run('send 500')
+      const [p] = r.pendingApprovals
+      const decision = [{ approvalId: p.approvalId, approved: true }]
+      const b = new Stalling().resume(r.conversationId!, decision)
+      await stalled
+      // Meanwhile A decides and runs the call; its claim is older than ORPHAN_CLAIM_MS when B goes on.
+      await new Bank().resume(r.conversationId!, decision)
+      await ToolApproval.objects
+        .filter({ approvalId: p.approvalId })
+        .update({ decidedAt: new Date(Date.now() - 2 * 60_000) })
+      release()
+      await expect(b).rejects.toBeInstanceOf(ApprovalConflict)
+      expect(transfers).toEqual([500])
+      expect(await resultsFor(r.conversationId!, p.toolCallId)).toHaveLength(1)
+      expect(await ToolApproval.objects.filter({ approvalId: p.approvalId }).count()).toBe(1)
+    })
+
     it('two new messages after a run died close the call once (re-review #3)', async () => {
       transfers.length = 0
       const Bank = bank({ amount: 500 })

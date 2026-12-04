@@ -4,6 +4,7 @@
 import { IntegrityError } from '@ghuri/orm'
 import type { ModelMessage } from 'ai'
 import { ToolError } from './errors'
+import { loadMessages } from './memory'
 import { type Conversation, ToolApproval } from './models'
 
 /** A tool call waiting for the user's confirmation (`result.pendingApprovals`). */
@@ -67,8 +68,12 @@ export interface ApprovalClaim {
 export const ORPHAN_CLAIM_MS = 60_000
 
 /**
- * Claim decisions before anything runs: one INSERT of `ToolApproval` rows, whose `approvalId` is unique. A decision
- * another request already claimed fails the whole claim with `ApprovalConflict`, so a call runs at most once.
+ * Claim decisions before anything runs: one INSERT of `ToolApproval` rows, whose `approvalId` is unique. The
+ * conversation is read again first: an approval that is no longer pending there (another request saved its decision)
+ * is refused, and only then is an old claim of a still-pending approval treated as an orphan (its request died before
+ * saving the decision) and removed. After the insert the conversation is checked once more, so a request that was
+ * stalled between reading the history and claiming can never run a call another request already ran. A conflict is
+ * `ApprovalConflict`, and this request's own claims are released.
  */
 export async function claimApprovals(
   conversation: Conversation,
@@ -76,12 +81,18 @@ export async function claimApprovals(
   runId?: string,
 ): Promise<void> {
   if (!claims.length) return
-  // Claims of approvals that are still pending are orphans once they are old (their decision was never saved).
+  const ids = claims.map((c) => c.approvalId)
+  const stillPending = async () => {
+    const pending = new Set(pendingApprovals(await loadMessages(conversation)).map((p) => p.approvalId))
+    return ids.filter((id) => !pending.has(id))
+  }
+  const conflict = (approvals: string[]) =>
+    new ApprovalConflict('These approvals were already decided by another request.', { approvals })
+  const decided = await stillPending()
+  if (decided.length) throw conflict(decided)
+  // Every approval is still pending in the history read just now: an old claim of one is an orphan.
   await ToolApproval.objects
-    .filter({
-      approvalId__in: claims.map((c) => c.approvalId),
-      decidedAt__lt: new Date(Date.now() - ORPHAN_CLAIM_MS),
-    })
+    .filter({ approvalId__in: ids, decidedAt__lt: new Date(Date.now() - ORPHAN_CLAIM_MS) })
     .delete()
   try {
     await ToolApproval.objects.bulkCreate(
@@ -101,12 +112,15 @@ export async function claimApprovals(
       ),
     )
   } catch (err) {
-    if (err instanceof IntegrityError) {
-      throw new ApprovalConflict('These approvals were already decided by another request.', {
-        approvals: claims.map((c) => c.approvalId),
-      })
-    }
+    if (err instanceof IntegrityError) throw conflict(ids)
     throw err
+  }
+  // A decision saved between the read above and the insert (by a request whose claim was taken for an orphan).
+  const late = await stillPending()
+  if (late.length) {
+    // Only this request's rows (by run id); without one they expire as orphans.
+    if (runId) await releaseClaims(claims, runId)
+    throw conflict(late)
   }
 }
 
