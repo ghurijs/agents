@@ -37,6 +37,15 @@
   enqueue (`null` included). `getConversation()` / `createConversation()` take `{ owner }`; exported:
   `ownerLookup()`, `conversationOwnerFields()`, `hasOwner()`, `unownedFilter()`, `InvalidConversationOwner`,
   `ConversationOwner`.
+- Tools from a remote MCP server (#12): `McpClientTools({ url, token | headers, prefix, include, exclude,
+  needsApproval, checkUrl, maxResponseBytes, timeoutMs, fetch })`, a Streamable HTTP client (`initialize`,
+  `Mcp-Session-Id`, paged `tools/list`, `tools/call`, JSON or SSE answers) that runs on Workers. `url`, `headers` and
+  `token` may be functions of the run, so tools are listed and called as the signed-in user. Tools are sorted by
+  name (a stable prompt prefix for caching); redirects are not followed, answers are capped (4 MiB), `checkUrl`
+  sees every request URL, a forgotten session is started again once, and a refused token fails the run with
+  `McpClientError` (`status` 401). `isError` results reach the model as tool errors.
+- Async tool loading: toolkits may implement `loadTools(ctx)`, which `Agent.loadTools(ctx)` awaits (in parallel)
+  when a run starts; `getTools()` stays synchronous and gives such a toolkit's last loaded tools.
 - Confirmation pauses for write tools (#13). `needsApproval` (`true` or `(input, ctx) => boolean`) on `tool()` /
   `@tool` and `AgentTool`; `needsApproval` on `ModelTools` / `ViewSetTools` (`true`, `'writes'`, a list of actions or
   per action) and `RouterTools` (all, or per registration). A run that wants such a call stops before it

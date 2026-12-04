@@ -226,6 +226,33 @@ new RouterTools(router, { include: ['posts', 'comments'], readOnly: true })
 new RouterTools(router, { exclude: ['users', 'posts_destroy'], actions: { posts: ['list', 'create'] } })
 ```
 
+### Tools from a remote MCP server
+
+`McpClientTools` lists another service's MCP tools when a run starts and calls them over one session, as the run's
+user (Streamable HTTP; works on Workers):
+
+```ts
+import { McpClientTools } from '@ghuri/agents'
+
+class CrmAgent extends Agent {
+  tools = [
+    new McpClientTools({
+      url: 'https://crm.example.com/mcp/',
+      token: (ctx) => ctx.extra.crmToken as string,      // Authorization: Bearer …, per run
+      prefix: 'crm',                                     // crm_search_contacts, …
+      needsApproval: 'writes',                           // confirm tools not annotated readOnlyHint
+      checkUrl: (url) => { if (url.hostname !== 'crm.example.com') throw new Error('host not allowed') },
+    }),
+  ]
+}
+await new CrmAgent().run('Find Ann', { user, context: { crmToken } })
+```
+
+Tools come sorted by name, so the prompt prefix (and its cache) stays the same between runs. Redirects are not
+followed, answers are capped at `maxResponseBytes` (4 MiB), and a refused token fails the run with
+`McpClientError` (`status` 401). Any toolkit can load its tools per run like this by implementing
+`loadTools(ctx)`; `agent.loadTools(ctx)` returns a run's tools.
+
 ## 5. Custom tools
 
 Three equivalent forms; tools receive `(input, ctx)` where `ctx.user` is the requesting user:

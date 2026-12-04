@@ -535,22 +535,47 @@ export class Agent {
     return owner ?? undefined
   }
 
-  /** All tools of this agent, normalized (toolkits expanded, declared methods bound). */
+  /**
+   * All tools of this agent, normalized (toolkits expanded, declared methods bound). A toolkit that loads its tools
+   * per run (`McpClientTools`) gives those of its last run: use `loadTools(ctx)` for a run's tools.
+   */
   getTools(): AgentTool[] {
-    const out: AgentTool[] = []
-    const add = (entry: unknown, key?: string) => {
-      if (isToolDecorator(entry)) out.push(standaloneTool(entry, key))
-      else if (isAgentTool(entry)) out.push(key && !entry.name ? { ...entry, name: key } : entry)
-      else if (isToolkit(entry)) out.push(...entry.getTools())
-      else
-        throw new ImproperlyConfigured(
-          `${this.constructor.name}.tools: unsupported entry ${key ? `'${key}'` : String(entry)} (use toolkits, tool({...}) or AgentTool objects).`,
-        )
-    }
+    return this.collectTools(this.toolEntries().map(([entry, key]) => this.expandEntry(entry, key)))
+  }
+
+  /**
+   * The tools of a run: like `getTools()`, but toolkits with `loadTools(ctx)` (remote MCP servers…) are awaited, in
+   * parallel. The order stays the declaration order, so a cached prompt prefix does not change between runs.
+   */
+  async loadTools(ctx: AgentRunContext): Promise<AgentTool[]> {
+    const groups = await Promise.all(
+      this.toolEntries().map(([entry, key]) =>
+        isToolkit(entry) && typeof entry.loadTools === 'function'
+          ? entry.loadTools(ctx)
+          : this.expandEntry(entry, key),
+      ),
+    )
+    return this.collectTools(groups)
+  }
+
+  private toolEntries(): Array<[unknown, string | undefined]> {
     const tools = this.tools
-    if (Array.isArray(tools)) for (const t of tools) add(t)
-    else if (tools && typeof tools === 'object') for (const [k, t] of Object.entries(tools)) add(t, k)
-    out.push(...collectDeclaredTools(this))
+    if (Array.isArray(tools)) return tools.map((t) => [t, undefined])
+    if (tools && typeof tools === 'object') return Object.entries(tools).map(([k, t]) => [t, k])
+    return []
+  }
+
+  private expandEntry(entry: unknown, key?: string): AgentTool[] {
+    if (isToolDecorator(entry)) return [standaloneTool(entry, key)]
+    if (isAgentTool(entry)) return [key && !entry.name ? { ...entry, name: key } : entry]
+    if (isToolkit(entry)) return entry.getTools()
+    throw new ImproperlyConfigured(
+      `${this.constructor.name}.tools: unsupported entry ${key ? `'${key}'` : String(entry)} (use toolkits, tool({...}) or AgentTool objects).`,
+    )
+  }
+
+  private collectTools(groups: AgentTool[][]): AgentTool[] {
+    const out = [...groups.flat(), ...collectDeclaredTools(this)]
     const seen = new Set<string>()
     for (const t of out) {
       if (seen.has(t.name))
@@ -756,7 +781,7 @@ export class Agent {
     }
     await this.beforeRun?.(ctx)
     let instructions = await this.getInstructions(ctx)
-    const tools = this.getTools()
+    const tools = await this.loadTools(ctx)
     const set = this.buildToolSet(ctx, tools)
     const toolApproval = this.buildToolApproval(ctx, tools)
     const searchOpts = toolSearchOptions(this.toolSearch)

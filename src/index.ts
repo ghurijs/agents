@@ -80,6 +80,16 @@ export {
   mcpWellKnownUrls,
 } from './mcp'
 export {
+  MCP_CLIENT_PROTOCOL_VERSION,
+  type McpCallToolResult,
+  McpClient,
+  McpClientError,
+  McpClientTools,
+  type McpClientToolsOptions,
+  type McpRemoteTool,
+  mcpToolOutput,
+} from './mcp-client'
+export {
   ConversationNotFound,
   type ConversationOwner,
   conversationOwnerFields,
