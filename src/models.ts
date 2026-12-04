@@ -16,6 +16,7 @@ import {
   TextField,
   UUIDField,
 } from '@ghuri/orm'
+import type { ModelMessage } from 'ai'
 
 /** The (swappable) user model: `AUTH_USER_MODEL`, default `auth.User`. Resolved lazily. */
 function userModel(): ModelClass {
@@ -112,14 +113,26 @@ const conversationModel = getConversationModel as unknown as () => typeof Conver
 export const MESSAGE_ROLES = ['system', 'user', 'assistant', 'tool'] as const
 export type MessageRole = (typeof MESSAGE_ROLES)[number]
 
+/** `JSON.parse` of a stored message content; text that is not JSON is returned as it is. */
+export function parseContent(text: unknown): unknown {
+  if (typeof text !== 'string') return text ?? null
+  try {
+    return JSON.parse(text)
+  } catch {
+    return text
+  }
+}
+
 /**
- * One AI SDK model message of a conversation (table `agents_message`). `content` is the message content as
- * JSON: a string, or parts (text, tool calls with their inputs, tool results / errors).
+ * One AI SDK model message of a conversation (table `agents_message`). `content` is the message content serialized
+ * as JSON text (a string, or parts: text, reasoning, tool calls with their inputs, tool results / errors). Text, not
+ * `jsonb`: a replayed message must serialize byte for byte as it was sent (provider signatures on thinking blocks and
+ * prompt-cache hits depend on it), and `jsonb` reorders object keys. `message.parts()` / `toModelMessage()` parse it.
  */
 export class Message extends Model({
   conversation: new ForeignKey(conversationModel, { onDelete: CASCADE, relatedName: 'messages' }),
   role: new CharField({ maxLength: 20, choices: MESSAGE_ROLES.map((r) => [r, r] as [string, string]) }),
-  content: new JSONField({ null: true }),
+  content: new TextField({ null: true, blank: true }),
   /**
    * The run that saved the message (`AgentRunContext.runId`). A background job keeps one id across its attempts,
    * so a retry finds what its own failed attempt saved.
@@ -130,6 +143,16 @@ export class Message extends Model({
   declare static objects: Manager<Message>
   declare conversationId: string
   static Meta = { appLabel: 'agents', ordering: ['id'], verboseName: 'message' }
+
+  /** The parsed content: a string, or the message parts. */
+  parts(): unknown {
+    return parseContent(this.content)
+  }
+
+  /** The AI SDK model message (`{ role, content }`). */
+  toModelMessage(): ModelMessage {
+    return { role: this.role, content: this.parts() } as ModelMessage
+  }
 }
 
 /** `Run.status` values. */

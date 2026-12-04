@@ -61,9 +61,11 @@ export {
   ConversationNotFound,
   createConversation,
   getConversation,
+  lastMessageId,
   loadMessages,
   memoryAvailable,
   saveMessages,
+  serializeContent,
 } from './memory'
 export {
   AbstractConversation,
@@ -75,6 +77,7 @@ export {
   MESSAGE_ROLES,
   Message,
   type MessageRole,
+  parseContent,
   RUN_STATUSES,
   Run,
   type RunStatus,

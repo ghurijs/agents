@@ -72,22 +72,23 @@ export async function createConversation(
 export async function loadMessages(conversation: Conversation | string): Promise<ModelMessage[]> {
   const id = typeof conversation === 'string' ? conversation : String(conversation.pk)
   const rows = await Message.objects.filter({ conversation: id }).orderBy('id')
-  return rows.map((r: any) => ({ role: r.role, content: r.content }) as ModelMessage)
+  return rows.map((r) => r.toModelMessage())
 }
 
-/** JSON-safe copy of a message's content (binary file data is base64-encoded). */
-function jsonContent(content: unknown): unknown {
-  return JSON.parse(
-    JSON.stringify(content, (_k, v) => {
-      if (v instanceof Uint8Array) {
-        let s = ''
-        for (const b of v) s += String.fromCharCode(b)
-        return btoa(s)
-      }
-      if (v instanceof URL) return v.toString()
-      return v
-    }),
-  )
+/**
+ * A message's content as stored: JSON text, keys in the order they were sent (binary file data base64-encoded).
+ * Loading it back gives a message that serializes exactly like the one sent.
+ */
+export function serializeContent(content: unknown): string {
+  return JSON.stringify(content ?? null, (_k, v) => {
+    if (v instanceof Uint8Array) {
+      let s = ''
+      for (const b of v) s += String.fromCharCode(b)
+      return btoa(s)
+    }
+    if (v instanceof URL) return v.toString()
+    return v
+  })
 }
 
 /** Id of a conversation's last message (0 when it has none): where a background job's messages will start. */
@@ -120,7 +121,7 @@ export async function insertMessages(
         new Message({
           conversationId: String(conversation.pk),
           role: m.role,
-          content: jsonContent(m.content),
+          content: serializeContent(m.content),
           ...(opts.runId ? { runId: opts.runId } : {}),
         } as any),
     ),

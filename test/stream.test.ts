@@ -66,7 +66,7 @@ for (const using of backends) {
       expect(other.ack).not.toHaveBeenCalled()
       const rows: any[] = await Message.objects.filter({ conversation: conversationId }).orderBy('id')
       expect(rows.map((r) => r.role)).toEqual(['user', 'assistant'])
-      expect(rows[1].content).toEqual([{ type: 'text', text: 'Background done.' }])
+      expect(rows[1].parts()).toEqual([{ type: 'text', text: 'Background done.' }])
       delete h.env.AGENTS_QUEUE
     })
 

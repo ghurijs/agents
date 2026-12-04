@@ -318,6 +318,10 @@ errors), saved step by step: a run that fails after a tool ran keeps that tool c
 id fails with `ConversationNotFound` (404 over HTTP). Set `memory = false` on an agent (or `run(…, { memory: false })`)
 for stateless runs. `loadMessages()`, `saveMessages()`, `createConversation()` are exported for custom flows.
 
+`Message.content` holds the content as JSON text, exactly as it was sent (not `jsonb`, which reorders keys): a
+replayed history serializes byte for byte like the original, which Anthropic's signed thinking blocks and prompt
+caching need. Use `message.parts()` / `message.toModelMessage()` to read it.
+
 The conversation's `agent` column is the agent name: the `AgentRouter.register()` name over HTTP/MCP, otherwise
 `static agentName` (falling back to the class name — set `agentName` explicitly, minifiers rename classes).
 

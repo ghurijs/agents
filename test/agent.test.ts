@@ -203,7 +203,8 @@ for (const using of backends) {
       expect(second.text).toBe('I remember 4 messages.')
       const rows = await Message.objects.filter({ conversation: first.conversationId }).orderBy('id')
       expect(rows.map((m: any) => m.role)).toEqual(['user', 'assistant', 'user', 'assistant'])
-      expect(rows[0].content).toBe('Hi, I am Alice')
+      expect(rows[0].content).toBe('"Hi, I am Alice"')
+      expect(rows[0].parts()).toBe('Hi, I am Alice')
 
       await expect(
         new Support().run('hijack', { user: bob, conversationId: first.conversationId }),
@@ -222,13 +223,13 @@ for (const using of backends) {
       const res = await new (makeAgent(model))().run('find A-1', { user: alice })
       const rows: any[] = await Message.objects.filter({ conversation: res.conversationId }).orderBy('id')
       expect(rows.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant'])
-      expect(rows[1].content[0]).toMatchObject({
+      expect(rows[1].parts()[0]).toMatchObject({
         type: 'tool-call',
         toolName: 'orders_list',
         input: { search: 'A-1' },
       })
-      expect(rows[2].content[0]).toMatchObject({ type: 'tool-result', toolName: 'orders_list' })
-      expect(rows[2].content[0].output.value.count).toBe(1)
+      expect(rows[2].parts()[0]).toMatchObject({ type: 'tool-result', toolName: 'orders_list' })
+      expect(rows[2].parts()[0].output.value.count).toBe(1)
     })
 
     it('hooks: beforeRun, onToolCall (can refuse), afterRun; memory can be turned off', async () => {

@@ -110,7 +110,7 @@ export async function runJob(
       .orderBy('-id')
       .first()
     if (own) {
-      const content = typeof own.content === 'string' ? safeParse(own.content) : own.content
+      const content = own.parts()
       const parts: any[] = Array.isArray(content) ? content : []
       if (own.role === 'assistant' && !parts.some((p) => p?.type === 'tool-call')) {
         return { conversationId, text: textOf(content), finishReason: 'stop' }
@@ -134,14 +134,6 @@ export async function runJob(
     conversationId: result.conversationId ?? conversationId,
     text: result.text,
     finishReason: result.finishReason,
-  }
-}
-
-function safeParse(text: string): unknown {
-  try {
-    return JSON.parse(text)
-  } catch {
-    return text
   }
 }
 
