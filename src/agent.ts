@@ -5,6 +5,7 @@ import {
   type RequestUser,
   tryGetContext,
 } from '@ghuri/core'
+import { atomic } from '@ghuri/orm'
 import type { APIRequest, PermissionClass } from '@ghuri/rest'
 import { NotAuthenticated, PermissionDenied } from '@ghuri/rest'
 import {
@@ -26,14 +27,17 @@ import {
 } from 'ai'
 import {
   type ApprovalClaim,
+  ApprovalConflict,
   type ApprovalDecision,
   claimApprovals,
   closingMessage,
   decisionMessage,
   denialMessage,
+  finishClaims,
   InvalidApproval,
   type PendingApproval,
   pendingApprovals,
+  releaseClaims,
   SUPERSEDED_REASON,
   staleDecisions,
 } from './approvals'
@@ -224,6 +228,8 @@ export class MessageRecorder {
     readonly conversation: Conversation,
     private input: ModelMessage[],
     readonly runId?: string,
+    /** Tool calls this run decided (tool call id → approval id): their results are saved only if the claim allows. */
+    private readonly decided: Map<string, string> = new Map(),
   ) {}
 
   /**
@@ -277,10 +283,46 @@ export class MessageRecorder {
     return this.chain
   }
 
+  /**
+   * Results of decided calls go through their claim (`claimed` → `done`): a call that another request closed meanwhile
+   * ("outcome unknown", its run looked dead) already has a result, so this one is not saved a second time.
+   */
+  private async withoutClosedResults(messages: ModelMessage[]): Promise<ModelMessage[]> {
+    if (!this.decided.size) return messages
+    const ids = new Set<string>()
+    for (const m of messages) {
+      if (m.role !== 'tool' || !Array.isArray(m.content)) continue
+      for (const p of m.content as any[]) {
+        const approvalId = p?.toolCallId ? this.decided.get(p.toolCallId) : undefined
+        if (approvalId && (p.type === 'tool-result' || p.type === 'tool-error')) ids.add(approvalId)
+      }
+    }
+    if (!ids.size) return messages
+    const won = await finishClaims([...ids])
+    const lostCalls = new Set<string>()
+    for (const [toolCallId, approvalId] of this.decided) {
+      if (!ids.has(approvalId)) continue
+      if (!won.has(approvalId)) lostCalls.add(toolCallId)
+      this.decided.delete(toolCallId)
+    }
+    if (!lostCalls.size) return messages
+    const out: ModelMessage[] = []
+    for (const m of messages) {
+      if (m.role !== 'tool' || !Array.isArray(m.content)) {
+        out.push(m)
+        continue
+      }
+      const content = (m.content as any[]).filter((p) => !lostCalls.has(p?.toolCallId))
+      if (content.length) out.push({ ...m, content } as ModelMessage)
+    }
+    return out
+  }
+
   private async write(force: boolean): Promise<void> {
     const fresh = this.response.slice(this.saved)
     if (!fresh.length && (this.inputSaved || !force)) return
-    await insertMessages(this.conversation, this.inputSaved ? fresh : [...this.input, ...fresh], {
+    const kept = await this.withoutClosedResults(fresh)
+    await insertMessages(this.conversation, this.inputSaved ? kept : [...this.input, ...kept], {
       runId: this.runId,
     })
     // Counted as saved before `updatedAt` is touched: a failure there must not insert them again.
@@ -680,7 +722,13 @@ export class Agent {
       const denial = denialMessage(pending)
       newMessages = [denial, ...newMessages]
       first.push(denial)
-      claims = pending.map((p) => ({ ...p, approved: false, reason: SUPERSEDED_REASON }))
+      // Saved with their `execution-denied` results: done at once.
+      claims = pending.map((p) => ({
+        ...p,
+        approved: false,
+        reason: SUPERSEDED_REASON,
+        state: 'done' as const,
+      }))
     }
     if (conversation && history.length) {
       // A confirmed call without a result: still running (refused), or its run died (closed as unknown).
@@ -717,11 +765,27 @@ export class Agent {
       search = this.addToolSearch(set, tools, searchOpts)
       instructions = appendInstructions(instructions, TOOL_SEARCH_NOTE)
     }
-    const recorder = conversation ? new MessageRecorder(conversation, newMessages, ctx.runId) : undefined
-    if (conversation && recorder) {
-      // Claim the decisions (a second claimant gets ApprovalConflict), then save them before any call runs.
-      await claimApprovals(conversation, claims, ctx.runId)
-      await recorder.saveFirst(first)
+    const recorder = conversation
+      ? new MessageRecorder(
+          conversation,
+          newMessages,
+          ctx.runId,
+          // The decided calls this run executes (or denies): their results need the claim (`finishClaims()`).
+          new Map(claims.filter((c) => c.state !== 'done').map((c) => [c.toolCallId, c.approvalId])),
+        )
+      : undefined
+    if (conversation && recorder && (claims.length || first.length)) {
+      // Claim the decisions (a second claimant gets ApprovalConflict) and save them before any call runs, in one
+      // transaction; without transactions (D1) the claims are released when saving fails.
+      try {
+        await atomic(async () => {
+          await claimApprovals(conversation, claims, ctx.runId)
+          await recorder.saveFirst(first)
+        })
+      } catch (err) {
+        if (!(err instanceof ApprovalConflict)) await releaseClaims(claims, ctx.runId)
+        throw err
+      }
     }
     return {
       ctx,

@@ -49,10 +49,13 @@
   `ask_<agent>` returns `pendingApprovals` and takes `approvals` (its `message` is no longer `required` in the
   schema). Background jobs that stopped for approvals are not run again. Decisions are single use: a run claims
   them first (one insert into the new `agents.ToolApproval` table, unique `approvalId`, migration
-  `0007_tool_approval`; also a record of who decided what) and saves the decision before any call runs. A second
-  resume of the same approval, or an approval racing a new message, gets `ApprovalConflict` (409) and runs
-  nothing. While a confirmed call has no result, other turns of the conversation get `ApprovalConflict`; after
-  `STALE_DECISION_MS` (10 minutes) the call is closed with an "outcome unknown" result. Over MCP the MCP client
+  `0007_tool_approval`; also a record of who decided what) and saves the decision before any call runs, in one
+  transaction (on D1, without transactions, the claim is released when saving fails, and a claim whose decision was
+  never saved expires after `ORPHAN_CLAIM_MS`). A second resume of the same approval, or an approval racing a new
+  message, gets `ApprovalConflict` (409) and runs nothing. While a confirmed call has no result, other turns of the
+  conversation get `ApprovalConflict`; after `STALE_DECISION_MS` (10 minutes) the call is closed with an "outcome
+  unknown" result. `ToolApproval.state` (`claimed` → `done` | `closed`, by conditional updates) makes that result
+  unique: one request closes the call, and a real result arriving after it is not saved. Over MCP the MCP client
   decides the approvals (a client set to always allow approves write tools itself). Exported: `pendingApprovals()`,
   `claimApprovals()`, `InvalidApproval`, `ApprovalConflict`, `ToolApproval`, `ApprovalDecision`, `PendingApproval`,
   `NeedsApproval`, `ToolkitApproval`; `@ghuri/agents/admin` registers a read-only `ToolApproval` admin.

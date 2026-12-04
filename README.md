@@ -329,7 +329,8 @@ const done = await agent.resume(r.conversationId, [{ approvalId: r.pendingApprov
 Approved calls run (`onToolCall` included), denied ones reach the model as `execution-denied` with your `reason`.
 Every pending approval needs a decision; a new message instead denies them. Decisions are single use: they are
 recorded in `agents.ToolApproval` (unique `approvalId`) and saved before the call runs, so a second resume of the
-same approval, or one racing a new message, gets `ApprovalConflict` (409) and runs nothing. Over HTTP the chat
+same approval, or one racing a new message, gets `ApprovalConflict` (409) and runs nothing. A confirmed call whose
+run died is closed once, with an "outcome unknown" result, after ten minutes. Over HTTP the chat
 answers `pendingApprovals` and takes `{ conversationId, approvals: [...] }` (or a `useChat` body after
 `addToolApprovalResponse()`); MCP `ask_<agent>` works the same way, but there the **MCP client** decides: a client
 set to always allow tools approves your write tools on its own. Keep tools that need a person's confirmation off

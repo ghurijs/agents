@@ -156,6 +156,10 @@ export class Message extends Model({
   }
 }
 
+/** `ToolApproval.state` values. */
+export const TOOL_APPROVAL_STATES = ['claimed', 'done', 'closed'] as const
+export type ToolApprovalState = (typeof TOOL_APPROVAL_STATES)[number]
+
 /**
  * A decision on a tool call that needed approval (table `agents_toolapproval`): who decided, when, and how. The unique
  * `approvalId` makes a decision single-use: two concurrent resumes, or a resume racing a new message, cannot both
@@ -168,6 +172,18 @@ export class ToolApproval extends Model({
   toolName: new CharField({ maxLength: 200, blank: true, default: '' }),
   approved: new BooleanField({ default: false }),
   reason: new TextField({ blank: true, default: '' }),
+  /**
+   * `claimed`: decided, the call's result not saved yet; `done`: the result is (being) saved by the run that decided;
+   * `closed`: given an "outcome unknown" (or denied) result because that run died. Moved by conditional updates, so
+   * exactly one result is saved per call.
+   */
+  state: new CharField({
+    maxLength: 10,
+    choices: TOOL_APPROVAL_STATES.map((s) => [s, s] as [string, string]),
+    default: 'claimed',
+  }),
+  /** When `state` left `claimed`. */
+  resolvedAt: new DateTimeField({ null: true, blank: true }),
   /** The run that took the decision (`Message.runId` of its messages). */
   runId: new UUIDField({ null: true, blank: true, editable: false }),
   decidedAt: new DateTimeField({ autoNowAdd: true }),

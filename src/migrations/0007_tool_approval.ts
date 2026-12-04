@@ -23,6 +23,17 @@ export default new Migration({
         toolName: { type: 'CharField', maxLength: 200, blank: true, default: '' },
         approved: { type: 'BooleanField', default: false },
         reason: { type: 'TextField', blank: true, default: '' },
+        state: {
+          type: 'CharField',
+          maxLength: 10,
+          default: 'claimed',
+          choices: [
+            ['claimed', 'claimed'],
+            ['done', 'done'],
+            ['closed', 'closed'],
+          ],
+        },
+        resolvedAt: { type: 'DateTimeField', null: true, blank: true },
         runId: { type: 'UUIDField', null: true, blank: true, editable: false },
         decidedAt: { type: 'DateTimeField', autoNowAdd: true },
       },

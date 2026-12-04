@@ -1,6 +1,6 @@
 // Confirmation pauses for write tools (#13): needsApproval, pending approvals, resume.
 import { include, path } from '@ghuri/core'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import {
   Agent,
@@ -14,6 +14,7 @@ import {
   loadMessages,
   Message,
   ModelTools,
+  ORPHAN_CLAIM_MS,
   pendingApprovals,
   STALE_DECISION_MS,
   saveMessages,
@@ -283,6 +284,96 @@ for (const using of backends) {
       const [closed] = await resultsFor(r.conversationId!, p.toolCallId)
       expect(closed.output).toEqual({ type: 'error-text', value: UNKNOWN_OUTCOME })
       expect(transfers).toEqual([])
+    })
+
+    it('a claim whose decision could not be saved is released, not stuck (re-review #2)', async () => {
+      transfers.length = 0
+      const Bank = bank({ amount: 500 })
+      const r = await new Bank().run('send 500')
+      const [p] = r.pendingApprovals
+      const decide = () =>
+        new Bank().resume(r.conversationId!, [{ approvalId: p.approvalId, approved: true }])
+      const insert = vi.spyOn(Message.objects, 'bulkCreate').mockRejectedValueOnce(new Error('db hiccup'))
+      await expect(decide()).rejects.toThrow('db hiccup')
+      insert.mockRestore()
+      expect(await ToolApproval.objects.filter({ approvalId: p.approvalId }).count()).toBe(0)
+      expect(pendingApprovals(await loadMessages(r.conversationId!))).toHaveLength(1)
+      await decide()
+      expect(transfers).toEqual([500])
+    })
+
+    it('an orphaned claim (decision never saved) expires; a fresh one is a conflict (re-review #2)', async () => {
+      transfers.length = 0
+      const Bank = bank({ amount: 500 })
+      const r = await new Bank().run('send 500')
+      const [p] = r.pendingApprovals
+      const c: any = await getConversationModel().objects.get({ id: r.conversationId })
+      // A request claimed it and died before saving its decision (on D1, without a transaction).
+      await claimApprovals(c, [{ ...p, approved: true }])
+      const decide = () =>
+        new Bank().resume(r.conversationId!, [{ approvalId: p.approvalId, approved: true }])
+      await expect(decide()).rejects.toBeInstanceOf(ApprovalConflict)
+      await ToolApproval.objects
+        .filter({ approvalId: p.approvalId })
+        .update({ decidedAt: new Date(Date.now() - ORPHAN_CLAIM_MS - 1000) })
+      await decide()
+      expect(transfers).toEqual([500])
+    })
+
+    it('two new messages after a run died close the call once (re-review #3)', async () => {
+      transfers.length = 0
+      const Bank = bank({ amount: 500 })
+      const r = await new Bank().run('send 500')
+      const [p] = r.pendingApprovals
+      const c: any = await getConversationModel().objects.get({ id: r.conversationId })
+      await claimApprovals(c, [{ ...p, approved: true }])
+      await saveMessages(c, [
+        decisionMessage(r.pendingApprovals, [{ approvalId: p.approvalId, approved: true }]),
+      ])
+      await ToolApproval.objects
+        .filter({ approvalId: p.approvalId })
+        .update({ decidedAt: new Date(Date.now() - STALE_DECISION_MS - 1000) })
+      const outcomes = await Promise.allSettled([
+        new Chat().run('hello?', { conversationId: r.conversationId }),
+        new Chat().run('anyone?', { conversationId: r.conversationId }),
+      ])
+      expect(outcomes.filter((o) => o.status === 'fulfilled').length).toBeGreaterThanOrEqual(1)
+      for (const o of outcomes) {
+        if (o.status === 'rejected') expect(o.reason).toBeInstanceOf(ApprovalConflict)
+      }
+      expect(await resultsFor(r.conversationId!, p.toolCallId)).toHaveLength(1)
+    })
+
+    it('the real result of a call closed as unknown meanwhile is not saved twice (re-review #3)', async () => {
+      let release: () => void = () => {}
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      let started: () => void = () => {}
+      const running = new Promise<void>((resolve) => {
+        started = resolve
+      })
+      class Slow extends bank({ amount: 500 }) {
+        static override agentName = 'bank'
+        override async onToolCall() {
+          started()
+          await gate // the call outlives STALE_DECISION_MS
+        }
+      }
+      const r = await new Slow().run('send 500')
+      const [p] = r.pendingApprovals
+      const resumed = new Slow().resume(r.conversationId!, [{ approvalId: p.approvalId, approved: true }])
+      await running
+      await ToolApproval.objects
+        .filter({ approvalId: p.approvalId })
+        .update({ decidedAt: new Date(Date.now() - STALE_DECISION_MS - 1000) })
+      await new Chat().run('still there?', { conversationId: r.conversationId })
+      release()
+      await resumed
+      const results = await resultsFor(r.conversationId!, p.toolCallId)
+      expect(results).toHaveLength(1)
+      expect(results[0].output).toEqual({ type: 'error-text', value: UNKNOWN_OUTCOME })
+      expect(((await ToolApproval.objects.get({ approvalId: p.approvalId })) as any).state).toBe('closed')
     })
 
     it('stream(): resumes with approvals too', async () => {

@@ -56,7 +56,15 @@ export interface ApprovalClaim {
   toolName: string
   approved: boolean
   reason?: string
+  /** `'done'` when the call's result is saved with the claim (a denial by a new message); default `'claimed'`. */
+  state?: 'claimed' | 'done'
 }
+
+/**
+ * A claim of an approval that is still pending in the history this old is orphaned: the request that made it failed
+ * to save its decision (a claim and its decision message are written within milliseconds of each other).
+ */
+export const ORPHAN_CLAIM_MS = 60_000
 
 /**
  * Claim decisions before anything runs: one INSERT of `ToolApproval` rows, whose `approvalId` is unique. A decision
@@ -68,6 +76,13 @@ export async function claimApprovals(
   runId?: string,
 ): Promise<void> {
   if (!claims.length) return
+  // Claims of approvals that are still pending are orphans once they are old (their decision was never saved).
+  await ToolApproval.objects
+    .filter({
+      approvalId__in: claims.map((c) => c.approvalId),
+      decidedAt__lt: new Date(Date.now() - ORPHAN_CLAIM_MS),
+    })
+    .delete()
   try {
     await ToolApproval.objects.bulkCreate(
       claims.map(
@@ -79,6 +94,8 @@ export async function claimApprovals(
             toolName: c.toolName.slice(0, 200),
             approved: c.approved,
             reason: c.reason ?? '',
+            state: c.state ?? 'claimed',
+            ...(c.state === 'done' ? { resolvedAt: new Date() } : {}),
             ...(runId ? { runId } : {}),
           } as any),
       ),
@@ -91,6 +108,34 @@ export async function claimApprovals(
     }
     throw err
   }
+}
+
+/** Undo `claimApprovals()` (the decision could not be saved). Never throws. */
+export async function releaseClaims(claims: ApprovalClaim[], runId?: string): Promise<void> {
+  if (!claims.length) return
+  try {
+    await ToolApproval.objects
+      .filter({ approvalId__in: claims.map((c) => c.approvalId), ...(runId ? { runId } : {}) })
+      .delete()
+  } catch (err) {
+    console.error('[ghuri.agents] could not release approval claims (they expire as orphans):', err)
+  }
+}
+
+/**
+ * The run that decided some approvals is about to save their calls' results: move each claim from `claimed` to
+ * `done`. Returns the approval ids it won; a claim already `closed` (its call was given an "outcome unknown" result
+ * meanwhile) is lost, and that result must not be saved a second time.
+ */
+export async function finishClaims(approvalIds: string[]): Promise<Set<string>> {
+  const won = new Set<string>()
+  for (const approvalId of approvalIds) {
+    const n = await ToolApproval.objects
+      .filter({ approvalId, state: 'claimed' })
+      .update({ state: 'done', resolvedAt: new Date() })
+    if (n > 0) won.add(approvalId)
+  }
+  return won
 }
 
 /** A decision saved in the history whose call has no result yet. */
@@ -138,24 +183,48 @@ export function closingMessage(decisions: UnfinishedDecision[]): ModelMessage {
 }
 
 /**
- * Decided calls without a result: refused (`ApprovalConflict`) while one may still be running, returned for closing
- * once every decision is older than `STALE_DECISION_MS` (or has no claim, e.g. saved before claims existed).
+ * Decided calls without a result. While one may still produce its result (its claim is `claimed` and recent, or its
+ * result or closing is being saved) the conversation is busy: `ApprovalConflict`. A call whose run died (claim
+ * `claimed` for longer than `STALE_DECISION_MS`, or stuck in `done` / `closed` without a saved result for longer than
+ * `ORPHAN_CLAIM_MS`) is claimed for closing with a conditional update, so only one request closes it; those are
+ * returned. Calls with no claim at all (saved before claims existed) are returned as they are.
  */
 export async function staleDecisions(messages: ReadonlyArray<ModelMessage>): Promise<UnfinishedDecision[]> {
   const open = unfinishedDecisions(messages)
   if (!open.length) return []
-  const claims = await ToolApproval.objects.filter({ approvalId__in: open.map((d) => d.approvalId) })
-  const cutoff = Date.now() - STALE_DECISION_MS
-  const running = claims.filter((c: any) => new Date(c.decidedAt).getTime() > cutoff)
-  if (running.length) {
-    throw new ApprovalConflict(
-      'A confirmed tool call of this conversation is still running; try again shortly.',
-      {
-        approvals: running.map((c: any) => c.approvalId),
-      },
-    )
+  const rows: any[] = await ToolApproval.objects.filter({ approvalId__in: open.map((d) => d.approvalId) })
+  const byId = new Map(rows.map((r) => [r.approvalId as string, r]))
+  const now = Date.now()
+  const time = (d: unknown) => (d ? new Date(d as string).getTime() : 0)
+  const busy: string[] = []
+  const closable: Array<{ decision: UnfinishedDecision; row?: any }> = []
+  for (const d of open) {
+    const row = byId.get(d.approvalId)
+    if (!row) closable.push({ decision: d })
+    else if (row.state === 'claimed' && time(row.decidedAt) > now - STALE_DECISION_MS) busy.push(d.approvalId)
+    else if (row.state !== 'claimed' && time(row.resolvedAt) > now - ORPHAN_CLAIM_MS) busy.push(d.approvalId)
+    else closable.push({ decision: d, row })
   }
-  return open
+  const conflict = (ids: string[]) =>
+    new ApprovalConflict('A confirmed tool call of this conversation is still running; try again shortly.', {
+      approvals: ids,
+    })
+  if (busy.length) throw conflict(busy)
+  const lost: string[] = []
+  for (const { decision, row } of closable) {
+    if (!row) continue
+    // Only the request whose update matches the row as read closes the call.
+    const n = await ToolApproval.objects
+      .filter({
+        approvalId: decision.approvalId,
+        state: row.state,
+        ...(row.resolvedAt ? { resolvedAt: row.resolvedAt } : { resolvedAt__isnull: true }),
+      })
+      .update({ state: 'closed', resolvedAt: new Date() })
+    if (!n) lost.push(decision.approvalId)
+  }
+  if (lost.length) throw conflict(lost)
+  return closable.map((c) => c.decision)
 }
 
 /** Why calls left pending are denied when the user sends a new message instead of deciding. */
