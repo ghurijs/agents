@@ -46,7 +46,14 @@ for (const using of backends) {
       const router = new AgentRouter().register('worker', Worker)
       const { conversationId } = await router.create('worker').enqueue('do it later', { user: alice })
       expect(sent).toEqual([
-        { type: 'ghuri.agents.run', agent: 'worker', input: 'do it later', userId: alice.id, conversationId },
+        {
+          type: 'ghuri.agents.run',
+          agent: 'worker',
+          input: 'do it later',
+          userId: alice.id,
+          conversationId,
+          after: 0,
+        },
       ])
       expect(await Conversation.objects.filter({ id: conversationId }).count()).toBe(1)
 

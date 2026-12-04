@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Messages are saved step by step (#14): the input with the first step's messages, then each finished step (an
+  assistant message and its tool results). A run that fails after a tool ran keeps the executed tool call in the
+  history, so continuing the conversation does not repeat it; a run that fails before its first step saves nothing.
+  Background runs record the conversation's last message id in the job (`after`); a retry continues after what the
+  failed attempt saved instead of sending the input again (`runJob()`).
+- `GET <agent>/conversations/<id>/?after=<message id>`: only the messages saved since, for a client that lost its
+  stream.
+- Stream errors are no longer hidden behind `NoOutputGeneratedError` (#16): `stream.done` rejects with the provider's
+  error (rate limit, overload, bad request), which also reaches `Run.error` and the `runFinished` signal. An `error`
+  chunk in the stream fails the run the same way. The UI message stream sends one `error` chunk for it.
+
 ## 0.1.0-alpha.7
 
 - `ModelTools` on a model with a composite primary key supports `list` and `create`; `retrieve`, `update` and

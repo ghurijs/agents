@@ -3,8 +3,8 @@
 // that. On Workers a dynamic import of a package that is not installed breaks the bundle, so there is no import.
 import { apps, ImproperlyConfigured } from '@ghuri/core'
 import type { Agent, AgentInput } from './agent'
-import { createConversation, memoryAvailable, ownerPk, titleFrom } from './memory'
-import { type EnqueueOptions, loadJobUser } from './queue'
+import { createConversation, lastMessageId, memoryAvailable, ownerPk, titleFrom } from './memory'
+import { type EnqueueOptions, loadJobUser, runJob } from './queue'
 import { agentsSettings } from './settings'
 
 /** Name of the task that runs queued agents. */
@@ -21,6 +21,8 @@ export interface AgentTaskJob {
   userId: unknown
   conversationId?: string
   context?: Record<string, unknown>
+  /** Id of the conversation's last message when the job was enqueued: a retry continues after it. */
+  after?: number
 }
 
 /** What the `agents.run` task returns (its `TaskResult.returnValue`). */
@@ -104,17 +106,7 @@ export function createRegisteredAgent(name: string): Agent {
 /** Run a queued agent job (the body of the `agents.run` task). */
 export async function runAgentJob(job: AgentTaskJob): Promise<AgentTaskReturn> {
   const agent = createRegisteredAgent(job.agent)
-  const user = await loadJobUser(job.userId)
-  const result = await agent.run(job.input, {
-    user,
-    conversationId: job.conversationId ?? null,
-    context: job.context,
-  })
-  return {
-    conversationId: result.conversationId ?? job.conversationId ?? null,
-    text: result.text,
-    finishReason: result.finishReason,
-  }
+  return runJob(agent, job, await loadJobUser(job.userId))
 }
 
 /** The `agents.run` task, defined on first use; undefined when `@ghuri/tasks` is not loaded. */
@@ -183,7 +175,7 @@ export async function enqueueAsTask(
     agent: agent.getName(),
     input,
     userId: ownerPk(opts.user),
-    ...(conversationId ? { conversationId } : {}),
+    ...(conversationId ? { conversationId, after: await lastMessageId(conversationId) } : {}),
     ...(opts.context ? { context: opts.context } : {}),
   })
   return { conversationId, taskResult, taskResultId: taskResult.id }

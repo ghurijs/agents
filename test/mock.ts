@@ -3,6 +3,10 @@ import { MockLanguageModelV4 } from 'ai/test'
 export type ScriptPart =
   | { type: 'text'; text: string }
   | { type: 'tool-call'; toolName: string; input: unknown; toolCallId?: string }
+  /** The provider call fails (`doGenerate` / `doStream` throw). */
+  | { type: 'throw'; error: unknown }
+  /** The stream sends an `error` chunk (streaming only). */
+  | { type: 'error'; error: unknown }
 
 /** One model step: parts, or a function of the prompt (to react to tool results). */
 export type ScriptStep = ScriptPart[] | ((prompt: any[]) => ScriptPart[])
@@ -23,6 +27,8 @@ export function scriptedModel(steps: ScriptStep[]) {
   const next = (prompt: any[]) => {
     const step = steps[i++] ?? [{ type: 'text', text: 'done' }]
     const parts = typeof step === 'function' ? step(prompt) : step
+    const thrown = parts.find((p) => p.type === 'throw')
+    if (thrown) throw thrown.error
     const content = parts.map((p) =>
       p.type === 'tool-call'
         ? {
@@ -34,7 +40,11 @@ export function scriptedModel(steps: ScriptStep[]) {
         : p,
     )
     const finishReason = {
-      unified: content.some((c) => c.type === 'tool-call') ? ('tool-calls' as const) : ('stop' as const),
+      unified: content.some((c) => c.type === 'error')
+        ? ('error' as const)
+        : content.some((c) => c.type === 'tool-call')
+          ? ('tool-calls' as const)
+          : ('stop' as const),
       raw: undefined,
     }
     return { content, finishReason }
@@ -44,7 +54,12 @@ export function scriptedModel(steps: ScriptStep[]) {
     modelId: 'mock-model',
     doGenerate: async (options: any) => {
       const { content, finishReason } = next(options.prompt)
-      return { content, finishReason, usage, warnings: [] } as any
+      return {
+        content: content.filter((c: any) => c.type !== 'error'),
+        finishReason,
+        usage,
+        warnings: [],
+      } as any
     },
     doStream: async (options: any) => {
       const { content, finishReason } = next(options.prompt)

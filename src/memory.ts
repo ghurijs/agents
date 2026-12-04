@@ -90,6 +90,12 @@ function jsonContent(content: unknown): unknown {
   )
 }
 
+/** Id of a conversation's last message (0 when it has none): where a background job's messages will start. */
+export async function lastMessageId(conversationId: string): Promise<number> {
+  const last: any = await Message.objects.filter({ conversation: conversationId }).orderBy('-id').first()
+  return last ? Number(last.pk) : 0
+}
+
 /** Append messages to a conversation and touch its `updatedAt`. */
 export async function saveMessages(conversation: Conversation, messages: ModelMessage[]): Promise<void> {
   if (!messages.length) return

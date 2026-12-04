@@ -10,7 +10,8 @@ import {
 import type { Agent, AgentInput } from './agent'
 import { captureCarried, restoreCarried } from './carry'
 import { UsageLimitExceeded } from './errors'
-import { createConversation, memoryAvailable, ownerPk, titleFrom } from './memory'
+import { createConversation, lastMessageId, memoryAvailable, ownerPk, titleFrom } from './memory'
+import { Message } from './models'
 import { agentsSettings } from './settings'
 
 /** Message body sent to the queue by `enqueue()`. */
@@ -22,6 +23,8 @@ export interface AgentJob {
   userId: unknown
   conversationId?: string
   context?: Record<string, unknown>
+  /** Id of the conversation's last message when the job was enqueued (see `runJob()`). */
+  after?: number
   /**
    * Request context to restore around the run (`captureContext()` of `@ghuri/core`, e.g. `{ tenant: '42' }`).
    * Left out when there is nothing to carry.
@@ -66,12 +69,69 @@ export async function enqueueRun(
     agent: agent.getName(),
     input,
     userId: ownerPk(opts.user),
-    ...(conversationId ? { conversationId } : {}),
+    ...(conversationId ? { conversationId, after: await lastMessageId(conversationId) } : {}),
     ...(opts.context ? { context: opts.context } : {}),
     ...(Object.keys(carried).length ? { carried } : {}),
   }
   await queue.send(job)
   return { conversationId }
+}
+
+/** What a background run of `runJob()` returns. */
+export interface JobRunResult {
+  conversationId: string | null
+  text: string
+  finishReason: string
+}
+
+function textOf(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.map((p: any) => (p?.type === 'text' ? p.text : '')).join('')
+}
+
+/**
+ * Run a background job (queue consumer, `agents.run` task). Messages are saved step by step, so a retry of a job
+ * whose earlier attempt failed after some steps finds them in the conversation (after `job.after`): it continues
+ * from there instead of sending the input again and repeating the tool calls; when the earlier attempt already
+ * answered, the answer is returned without running the model again.
+ */
+export async function runJob(
+  agent: Agent,
+  job: { input: AgentInput; conversationId?: string; context?: Record<string, unknown>; after?: number },
+  user: RequestUser,
+): Promise<JobRunResult> {
+  const conversationId = job.conversationId ?? null
+  let input = job.input
+  if (conversationId && typeof job.after === 'number' && memoryAvailable()) {
+    const saved: any[] = await Message.objects
+      .filter({ conversation: conversationId, id__gt: job.after })
+      .orderBy('-id')
+      .slice(0, 1)
+    const last = saved[0]
+    if (last) {
+      const content = typeof last.content === 'string' ? safeParse(last.content) : last.content
+      const toolCalls = Array.isArray(content) && content.some((p: any) => p?.type === 'tool-call')
+      if (last.role === 'assistant' && !toolCalls) {
+        return { conversationId, text: textOf(content), finishReason: 'stop' }
+      }
+      input = []
+    }
+  }
+  const result = await agent.run(input, { user, conversationId, context: job.context })
+  return {
+    conversationId: result.conversationId ?? conversationId,
+    text: result.text,
+    finishReason: result.finishReason,
+  }
+}
+
+function safeParse(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return text
+  }
 }
 
 /** Load the user a queued run acts for (`AUTH_USER_MODEL`); anonymous when `userId` is null. */
@@ -95,12 +155,7 @@ export function consumeAgentQueue(queue: string, create: (name: string) => Agent
       try {
         const agent = create(job.agent)
         await restoreCarried(job.carried, async () => {
-          const user = await loadJobUser(job.userId)
-          await agent.run(job.input, {
-            user,
-            conversationId: job.conversationId ?? null,
-            context: job.context,
-          })
+          await runJob(agent, job, await loadJobUser(job.userId))
         })
         msg.ack()
       } catch (err) {

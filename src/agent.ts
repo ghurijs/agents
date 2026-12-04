@@ -145,6 +145,65 @@ interface Prepared {
   search?: { always: string[]; deferred: string[] }
   /** Who the run's tokens count against (`AGENTS.USAGE_LIMITS`). */
   usage: UsageSubject[]
+  /** Saves the run's messages step by step (with memory). */
+  recorder?: MessageRecorder
+}
+
+/**
+ * Saves a run's messages to its conversation while the run goes: the input together with the first messages of
+ * the response, then the messages of every finished step. A run that fails after a tool ran keeps every executed
+ * tool call in the history; a run that fails before anything happened saves nothing (a retry starts clean).
+ */
+export class MessageRecorder {
+  private response: ModelMessage[] = []
+  private saved = 0
+  private inputSaved = false
+  private chain: Promise<void> = Promise.resolve()
+
+  constructor(
+    readonly conversation: Conversation,
+    readonly input: ModelMessage[],
+  ) {}
+
+  /** The run's response messages so far (the AI SDK's `responseMessages` in `prepareStep`). */
+  update(response: ReadonlyArray<ModelMessage>): Promise<void> {
+    if (response.length > this.response.length) this.response = [...response]
+    return this.flush()
+  }
+
+  /** A step ended with these messages. */
+  addStep(messages: ReadonlyArray<ModelMessage> | undefined): Promise<void> {
+    if (messages?.length) this.response = [...this.response, ...messages]
+    return this.flush()
+  }
+
+  /** The run finished: save what is left (and the input, even without a response). Throws when saving fails. */
+  finish(response: ReadonlyArray<ModelMessage>): Promise<void> {
+    this.response = [...response]
+    return this.flush(true)
+  }
+
+  /** The run failed: save what was not saved yet. Never throws. */
+  async settle(): Promise<void> {
+    try {
+      await this.flush()
+    } catch (err) {
+      console.error('[ghuri.agents] the messages of a failed run could not be saved:', err)
+    }
+  }
+
+  private flush(force = false): Promise<void> {
+    this.chain = this.chain.catch(() => {}).then(() => this.write(force))
+    return this.chain
+  }
+
+  private async write(force: boolean): Promise<void> {
+    const fresh = this.response.slice(this.saved)
+    if (!fresh.length && (this.inputSaved || !force)) return
+    await saveMessages(this.conversation, this.inputSaved ? fresh : [...this.input, ...fresh])
+    this.saved += fresh.length
+    this.inputSaved = true
+  }
 }
 
 const TOOL_SEARCH_NOTE =
@@ -434,6 +493,7 @@ export class Agent {
       startedAt: Date.now(),
       usage,
       ...(search ? { search } : {}),
+      ...(conversation ? { recorder: new MessageRecorder(conversation, newMessages) } : {}),
     }
   }
 
@@ -474,6 +534,7 @@ export class Agent {
   }
 
   protected callSettings(p: Prepared): Record<string, unknown> {
+    const recorder = p.recorder
     return {
       model: p.model,
       ...(p.instructions ? { instructions: p.instructions } : {}),
@@ -484,12 +545,27 @@ export class Agent {
       ...(this.maxOutputTokens !== undefined ? { maxOutputTokens: this.maxOutputTokens } : {}),
       ...(this.providerOptions ? { providerOptions: this.providerOptions } : {}),
       ...(p.ctx.signal ? { abortSignal: p.ctx.signal } : {}),
-      ...(p.search
+      ...(p.search ? { activeTools: this.activeToolsFor(p.search, p.ctx.messages) } : {}),
+      ...(p.search || recorder
         ? {
-            activeTools: this.activeToolsFor(p.search, p.ctx.messages),
-            prepareStep: ({ messages }: { messages: ModelMessage[] }) => ({
-              activeTools: this.activeToolsFor(p.search!, messages),
-            }),
+            prepareStep: async ({
+              messages,
+              responseMessages,
+            }: {
+              messages: ModelMessage[]
+              responseMessages?: ModelMessage[]
+            }) => {
+              // Tool calls approved in an earlier run execute before the first step: save their results now.
+              if (recorder && responseMessages)
+                await inContext(p.ghuri, () => recorder.update(responseMessages))
+              return p.search ? { activeTools: this.activeToolsFor(p.search, messages) } : undefined
+            },
+          }
+        : {}),
+      ...(recorder
+        ? {
+            onStepEnd: (step: { response?: { messages?: ModelMessage[] } }) =>
+              inContext(p.ghuri, () => recorder.addStep(step.response?.messages)),
           }
         : {}),
     }
@@ -509,7 +585,7 @@ export class Agent {
     // Count the tokens first: they were spent even if saving or `afterRun` fails. Never throws.
     await recordUsage(this, p.ctx.user, p.usage, r.usage)
     const messages = [...p.ctx.newMessages, ...r.responseMessages]
-    if (p.ctx.conversation) await saveMessages(p.ctx.conversation, messages)
+    if (p.recorder) await p.recorder.finish(r.responseMessages)
     const result: AgentRunResult = {
       text: r.text,
       messages,
@@ -522,6 +598,16 @@ export class Agent {
     await this.afterRun?.(result, p.ctx)
     await this.recordRun(p, result)
     return result
+  }
+
+  /**
+   * A run failed: save the messages of the steps that finished (executed tool calls stay in the history), trace
+   * it and send `runFinished` with the error. Returns the error to throw.
+   */
+  protected async fail(p: Prepared, error: unknown): Promise<unknown> {
+    await p.recorder?.settle()
+    await this.recordRun(p, undefined, error)
+    return error
   }
 
   /** Trace a finished run (`AGENTS.TRACE_RUNS`) and send `runFinished`. Never throws. */
@@ -546,8 +632,7 @@ export class Agent {
     try {
       res = await generateText(this.callSettings(p) as any)
     } catch (err) {
-      await this.recordRun(p, undefined, err)
-      throw err
+      throw await this.fail(p, err)
     }
     return this.finish(p, {
       text: res.text,
@@ -579,7 +664,18 @@ export class Agent {
    */
   async stream(input: AgentInput, opts: RunOptions = {}): Promise<AgentStream> {
     const p = await this.prepare(input, opts)
-    const result = streamText(this.callSettings(p) as any) as StreamTextResult<ToolSet, any, any>
+    const settings = this.callSettings(p)
+    // `streamText` reports provider errors only to `onError`; its promises then reject with a generic
+    // `NoOutputGeneratedError` (or resolve with `finishReason: 'error'`). Keep the real error for `done`.
+    const failure: { error?: unknown } = {}
+    const onError = settings.onError as ((event: { error: unknown }) => unknown) | undefined
+    const result = streamText({
+      ...settings,
+      onError: (event: { error: unknown }) => {
+        if (!('error' in failure)) failure.error = event.error
+        return onError?.(event)
+      },
+    } as any) as StreamTextResult<ToolSet, any, any>
     const done = (async () => {
       let parts: [string, unknown, ReadonlyArray<any>, LanguageModelUsage, string, ReadonlyArray<unknown>]
       try {
@@ -592,9 +688,9 @@ export class Agent {
           result.steps,
         ])) as typeof parts
       } catch (err) {
-        await inContext(p.ghuri, () => this.recordRun(p, undefined, err))
-        throw err
+        throw await inContext(p.ghuri, () => this.fail(p, 'error' in failure ? failure.error : err))
       }
+      if ('error' in failure) throw await inContext(p.ghuri, () => this.fail(p, failure.error))
       const [text, responseMessages, content, usage, finishReason, steps] = parts
       return inContext(p.ghuri, () =>
         this.finish(p, {
@@ -609,7 +705,7 @@ export class Agent {
     })()
     done.catch(() => {})
     p.ghuri?.executionCtx?.waitUntil(done.catch(() => {}))
-    return new AgentStream(result, done, p.ctx.conversationId)
+    return new AgentStream(result, done, p.ctx.conversationId, failure)
   }
 }
 
@@ -618,9 +714,14 @@ export class AgentStream {
   constructor(
     /** The AI SDK `streamText` result (fullStream, textStream, …). */
     readonly result: StreamTextResult<ToolSet, any, any>,
-    /** Resolves after the stream finished and the conversation was saved. */
+    /**
+     * Resolves after the stream finished and the conversation was saved. Rejects with the provider's error (rate
+     * limit, overload, bad request…) when the stream failed.
+     */
     readonly done: Promise<AgentRunResult>,
     readonly conversationId?: string,
+    /** The stream's error, once `onError` reported one (already sent to UI clients as an `error` chunk). */
+    private readonly failure: { error?: unknown } = {},
   ) {}
 
   /** Plain text deltas. */
@@ -636,6 +737,7 @@ export class AgentStream {
   toUIMessageStream(): ReadableStream<UIMessageChunk> {
     const conversationId = this.conversationId
     const done = this.done
+    const failure = this.failure
     const stream = this.result.toUIMessageStream({
       messageMetadata: ({ part }: { part: { type: string } }) =>
         part.type === 'start' && conversationId ? { conversationId } : undefined,
@@ -647,6 +749,8 @@ export class AgentStream {
           try {
             await done
           } catch (err) {
+            // A stream error was already sent as an `error` chunk; only report what came after (saving…).
+            if ('error' in failure && err === failure.error) return
             controller.enqueue({ type: 'error', errorText: errorText(err) } as UIMessageChunk)
           }
         },

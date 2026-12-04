@@ -88,7 +88,7 @@ describe('agents on @ghuri/tasks', () => {
       const row = await DBTaskResult.objects.get({ pk: taskResultId })
       expect([row.taskPath, row.maxAttempts, row.carried]).toEqual(['agents.run', 3, { store: 's-7' }])
       expect(row.args).toEqual([
-        { agent: 'helper', input: 'summarize my week', userId: alice.id, conversationId },
+        { agent: 'helper', input: 'summarize my week', userId: alice.id, conversationId, after: 0 },
       ])
       expect(await Conversation.objects.filter({ id: conversationId }).count()).toBe(1)
       expect(await messagesOf(conversationId)).toEqual([])
