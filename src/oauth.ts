@@ -196,7 +196,12 @@ export function requireScopes(
   if (isAgentTool(target)) return add(target)
   if (isToolkit(target)) {
     const inner = target
-    return { getTools: () => inner.getTools().map(add) } as Toolkit
+    return {
+      getTools: () => inner.getTools().map(add),
+      ...(typeof inner.loadTools === 'function'
+        ? { loadTools: async (ctx: unknown) => (await inner.loadTools!(ctx)).map(add) }
+        : {}),
+    } as Toolkit
   }
   throw new TypeError('requireScopes() expects a tool or a toolkit.')
 }

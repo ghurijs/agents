@@ -36,12 +36,14 @@ export interface McpClientToolsOptions {
   exclude?: string[]
   /**
    * Confirm calls with the user before they run: `true`, `'writes'` (tools not annotated `readOnlyHint`), a list of
-   * server tool names, or per name (`{ delete_contact: true, '*': false }`).
+   * server tool names, or per name. `'writes'` trusts the server's annotations; for a server you don't control, ask
+   * for every tool except an allow-list: `{ search_contacts: false, '*': true }`.
    */
   needsApproval?: ToolkitApproval
   /**
    * Called with the URL before every request; throw to refuse it (an allow-list of hosts, no private addresses…).
-   * Redirects are never followed.
+   * Redirects are never followed. Without it nothing guards the URL: on Node a URL taken from users or settings can
+   * reach internal addresses (SSRF). Set it whenever the URL is not a fixed, trusted one.
    */
   checkUrl?: (url: URL, ctx: AgentRunContext) => MaybePromise<void>
   /** Largest response body read, in bytes (default 4 MiB). */
@@ -88,7 +90,22 @@ export interface McpCallToolResult {
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024
 const DEFAULT_TIMEOUT = 30_000
 
-async function readCapped(res: Response, max: number): Promise<string> {
+/** Cancel `reader` when `signal` aborts (a fetch whose body ignores the abort would otherwise hang). */
+function cancelOnAbort(reader: ReadableStreamDefaultReader<Uint8Array>, signal?: AbortSignal): () => void {
+  if (!signal) return () => {}
+  const abort = () => void reader.cancel(signal.reason).catch(() => {})
+  if (signal.aborted) abort()
+  signal.addEventListener('abort', abort, { once: true })
+  return () => signal.removeEventListener('abort', abort)
+}
+
+function abortError(signal: AbortSignal | undefined): McpClientError | undefined {
+  if (!signal?.aborted) return undefined
+  const reason = signal.reason as Error | undefined
+  return new McpClientError(`MCP request aborted: ${reason?.message ?? 'timed out'}.`, { cause: reason })
+}
+
+async function readCapped(res: Response, max: number, signal?: AbortSignal): Promise<string> {
   const declared = Number(res.headers.get('content-length'))
   if (Number.isFinite(declared) && declared > max) {
     await res.body?.cancel()
@@ -96,20 +113,69 @@ async function readCapped(res: Response, max: number): Promise<string> {
   }
   if (!res.body) return ''
   const reader = res.body.getReader()
+  const release = cancelOnAbort(reader, signal)
   const decoder = new TextDecoder()
   let size = 0
   let text = ''
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    size += value.byteLength
-    if (size > max) {
-      await reader.cancel()
-      throw new McpClientError(`MCP response too large (over ${max} bytes).`)
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      const aborted = abortError(signal)
+      if (aborted) throw aborted
+      if (done) break
+      size += value.byteLength
+      if (size > max) {
+        await reader.cancel()
+        throw new McpClientError(`MCP response too large (over ${max} bytes).`)
+      }
+      text += decoder.decode(value, { stream: true })
     }
-    text += decoder.decode(value, { stream: true })
+  } finally {
+    release()
   }
   return text + decoder.decode()
+}
+
+/**
+ * Read an SSE body until `isReply` matches one of its JSON-RPC messages, then cancel the rest of the stream. Capped at
+ * `max` bytes.
+ */
+async function readSseReply(
+  res: Response,
+  max: number,
+  isReply: (m: unknown) => boolean,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  if (!res.body) return undefined
+  const reader = res.body.getReader()
+  const release = cancelOnAbort(reader, signal)
+  const decoder = new TextDecoder()
+  let size = 0
+  let buffer = ''
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      const aborted = abortError(signal)
+      if (aborted) throw aborted
+      if (value) {
+        size += value.byteLength
+        if (size > max) throw new McpClientError(`MCP response too large (over ${max} bytes).`)
+        buffer += decoder.decode(value, { stream: true })
+      }
+      if (done) buffer += `${decoder.decode()}\n\n`
+      // Complete events end with a blank line; keep the partial tail for the next chunk.
+      const cut = Math.max(buffer.lastIndexOf('\n\n'), buffer.lastIndexOf('\r\n\r\n'))
+      if (cut >= 0) {
+        const found = sseMessages(buffer.slice(0, cut)).find(isReply)
+        buffer = buffer.slice(cut).replace(/^(\r?\n)+/, '')
+        if (found) return found
+      }
+      if (done) return undefined
+    }
+  } finally {
+    release()
+    await reader.cancel().catch(() => {})
+  }
 }
 
 /** The JSON-RPC messages of an SSE body (`data:` lines of each event). */
@@ -216,6 +282,7 @@ export class McpClient {
     const signals = [AbortSignal.timeout(this.opts.timeoutMs ?? DEFAULT_TIMEOUT)]
     if (this.opts.signal) signals.push(this.opts.signal)
     if (opts.signal) signals.push(opts.signal)
+    const signal = AbortSignal.any(signals)
     const fetcher = this.opts.fetch ?? ((input: string, init: RequestInit) => fetch(input, init))
     let res: Response
     try {
@@ -229,7 +296,7 @@ export class McpClient {
           ...(params !== undefined ? { params } : {}),
         }),
         redirect: 'manual',
-        signal: AbortSignal.any(signals),
+        signal,
       })
     } catch (err) {
       throw new McpClientError(`MCP request to ${target.host} failed: ${(err as Error)?.message ?? err}`, {
@@ -262,21 +329,30 @@ export class McpClient {
         { status: res.status },
       )
     }
-    const text = await readCapped(res, this.opts.maxResponseBytes ?? DEFAULT_MAX_BYTES)
-    const type = res.headers.get('content-type') ?? ''
-    let messages: unknown[]
-    if (type.includes('text/event-stream')) messages = sseMessages(text)
-    else {
-      try {
-        const parsed = JSON.parse(text)
-        messages = Array.isArray(parsed) ? parsed : [parsed]
-      } catch (err) {
-        throw new McpClientError(`MCP server ${target.host} answered invalid JSON.`, { cause: err })
+    const isReply = (m: any) => m && typeof m === 'object' && m.id === id && ('result' in m || 'error' in m)
+    const max = this.opts.maxResponseBytes ?? DEFAULT_MAX_BYTES
+    let reply: any
+    try {
+      if ((res.headers.get('content-type') ?? '').includes('text/event-stream')) {
+        // Stop reading at the answer: a server may keep the stream open after it.
+        reply = await readSseReply(res, max, isReply, signal)
+      } else {
+        const text = await readCapped(res, max, signal)
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(text)
+        } catch (err) {
+          throw new McpClientError(`MCP server ${target.host} answered invalid JSON.`, { cause: err })
+        }
+        reply = (Array.isArray(parsed) ? parsed : [parsed]).find(isReply)
       }
+    } catch (err) {
+      if (err instanceof McpClientError) throw err
+      throw new McpClientError(
+        `MCP answer from ${target.host} could not be read: ${(err as Error)?.message ?? err}`,
+        { cause: err },
+      )
     }
-    const reply = messages.find(
-      (m: any) => m && typeof m === 'object' && m.id === id && ('result' in m || 'error' in m),
-    ) as any
     if (!reply) throw new McpClientError(`MCP server ${target.host} sent no answer to '${method}'.`)
     if (reply.error) {
       throw new McpClientError(`MCP '${method}' failed: ${reply.error.message ?? 'error'}`, {
@@ -323,21 +399,19 @@ export function mcpToolOutput(result: McpCallToolResult, toolName: string): unkn
  * capped (`maxResponseBytes`). A refused token is `McpClientError` with `status` 401.
  */
 export class McpClientTools extends Toolkit {
-  private last?: AgentTool[]
-
   constructor(readonly options: McpClientToolsOptions) {
     super()
     if (!options?.url) throw new ImproperlyConfigured('McpClientTools needs a `url`.')
   }
 
-  /** The tools of the last run that loaded them (for reports); a run loads its own with `loadTools()`. */
+  /**
+   * Always throws: the tools exist per run (they hold that run's session and credentials), so there is no list to give
+   * outside a run. Agents call `loadTools(ctx)`; an `McpServer` cannot serve this toolkit.
+   */
   getTools(): AgentTool[] {
-    if (!this.last) {
-      throw new ImproperlyConfigured(
-        'McpClientTools lists its tools over the network when a run starts: use `await agent.loadTools(ctx)`.',
-      )
-    }
-    return this.last
+    throw new ImproperlyConfigured(
+      'McpClientTools lists its tools over the network for each run: use `await agent.loadTools(ctx)` (an McpServer cannot serve it).',
+    )
   }
 
   /** A session with the server for `ctx` (headers and token of the run). */
@@ -370,14 +444,19 @@ export class McpClientTools extends Toolkit {
       .filter((t) => !o.include || o.include.includes(t.name))
       .filter((t) => !o.exclude?.includes(t.name))
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    const tools = remote.map((t) => this.toAgentTool(client, t))
+    const tools: AgentTool[] = []
     const seen = new Set<string>()
-    for (const t of tools) {
-      if (seen.has(t.name))
-        throw new ImproperlyConfigured(`McpClientTools: two remote tools are named '${t.name}'.`)
+    for (const t of remote.map((r) => this.toAgentTool(client, r))) {
+      // A remote server must not be able to break every run: a duplicate name is skipped, not an error.
+      if (seen.has(t.name)) {
+        console.warn(
+          `[ghuri.agents] McpClientTools(${client.url}): skipped a second remote tool named '${t.name}'.`,
+        )
+        continue
+      }
       seen.add(t.name)
+      tools.push(t)
     }
-    this.last = tools
     return tools
   }
 

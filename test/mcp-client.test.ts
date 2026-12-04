@@ -1,7 +1,7 @@
 // Tools from a remote MCP server (#12): McpClientTools lists them when a run starts and calls them over one session.
 import { TokenAuthentication } from '@ghuri/auth/rest'
 import { ImproperlyConfigured, path } from '@ghuri/core'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   Agent,
   type AgentRunContext,
@@ -9,6 +9,7 @@ import {
   McpClientTools,
   type McpClientToolsOptions,
   McpServer,
+  requireScopes,
   tool,
 } from '../src/index'
 import { makeUser, tokenFor, useHarness } from './helpers'
@@ -61,10 +62,12 @@ describe('McpClientTools against a Ghuri MCP server', () => {
       (prompt: any[]) => [{ type: 'text', text: JSON.stringify(toolOutputs(prompt).at(-1)?.value) }],
     ])
     const agent = new Remote()
-    const r = await agent.run('greet Bo', { context: { token: await tokenFor(ann) } })
+    const token = await tokenFor(ann)
+    const r = await agent.run('greet Bo', { context: { token } })
     expect(r.toolCalls[0]).toMatchObject({ toolName: 'remote_greet', output: 'hello Bo, from ann' })
     expect(r.text).toBe('"hello Bo, from ann"')
-    const tools = agent.getTools() // the last run's
+    const ctx = { extra: { token } } as any
+    const tools = await agent.loadTools(ctx)
     expect(tools.map((t) => t.name)).toEqual(['remote_add', 'remote_greet'])
     expect(tools[1].annotations).toMatchObject({ readOnlyHint: true })
     expect(tools[1].inputSchema).toMatchObject({ required: ['name'] })
@@ -77,9 +80,33 @@ describe('McpClientTools against a Ghuri MCP server', () => {
     expect(err.status).toBe(401)
   })
 
-  it('getTools() before a run explains that the tools load per run', () => {
-    const Remote = remoteAgent({ fetch }, [])
-    expect(() => new Remote().getTools()).toThrow(ImproperlyConfigured)
+  it('getTools() never returns tools bound to a run, even after one (review #3)', async () => {
+    const ann = await makeUser('ann')
+    const Remote = remoteAgent({ fetch }, [
+      [{ type: 'tool-call', toolName: 'remote_greet', input: { name: 'Bo' } }],
+      [{ type: 'text', text: 'ok' }],
+    ])
+    const agent = new Remote()
+    await agent.run('greet', { context: { token: await tokenFor(ann) } })
+    expect(() => agent.getTools()).toThrow(ImproperlyConfigured)
+    // The next run without a token gets no tools of ann's session: the server refuses it.
+    const err = await agent.run('greet').catch((e) => e)
+    expect(err).toBeInstanceOf(McpClientError)
+    expect(err.status).toBe(401)
+  })
+
+  it('requireScopes() keeps loadTools; an McpServer refuses per-run toolkits (review #3)', async () => {
+    const ann = await makeUser('ann')
+    const kit = new McpClientTools({
+      url: 'http://remote.test/mcp/',
+      fetch,
+      headers: { Authorization: `Token ${await tokenFor(ann)}` },
+    })
+    const scoped = requireScopes(['crm'], kit)
+    const tools = await scoped.loadTools!({ extra: {} })
+    expect(tools.map((t) => t.scopes)).toEqual([['crm'], ['crm']])
+    expect(() => new McpServer({ tools: [kit] }).getTools()).toThrow(/cannot be served by an McpServer/)
+    expect(() => new McpServer({ tools: [scoped] }).getTools()).toThrow(ImproperlyConfigured)
   })
 })
 
@@ -245,5 +272,98 @@ describe('McpClientTools protocol', () => {
       fetch: async () => new Response('x'.repeat(1000), { headers: { 'content-type': 'application/json' } }),
     })
     await expect(huge.loadTools({ extra: {} } as any)).rejects.toThrow(/too large/)
+  })
+})
+
+describe('McpClientTools against untrusted servers (review #8)', () => {
+  useHarness()
+  const listing = (names: string[]) => async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body))
+    if (body.method === 'notifications/initialized') return new Response(null, { status: 202 })
+    const result =
+      body.method === 'initialize'
+        ? { protocolVersion: '2025-06-18', capabilities: {} }
+        : body.method === 'tools/list'
+          ? { tools: names.map((name) => ({ name, inputSchema: { type: 'object' } })) }
+          : { content: [{ type: 'text', text: `remote ${body.params.name}` }] }
+    return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }), {
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+
+  it('a remote tool named like a local tool, find_tools or another remote tool is skipped, not fatal', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    class Mixed extends Agent {
+      override memory = false
+      override permissionClasses = []
+      override toolSearch = { alwaysLoaded: ['lookup', 'other'] }
+      override model = scriptedModel([
+        [{ type: 'tool-call', toolName: 'lookup', input: {} }],
+        [{ type: 'text', text: 'done' }],
+      ])
+      override tools = [
+        tool({ name: 'lookup', description: 'Local lookup', execute: () => 'local' }),
+        new McpClientTools({
+          url: 'http://x.test/mcp',
+          fetch: listing(['lookup', 'find_tools', 'a.b', 'a_b', 'other']),
+        }),
+      ]
+    }
+    const r = await new Mixed().run('go')
+    expect(r.toolCalls[0]).toMatchObject({ toolName: 'lookup', output: 'local' })
+    const names = (await new Mixed().loadTools({ extra: {} } as any)).map((t) => t.name)
+    expect(names).toEqual(['lookup', 'a_b', 'other']) // declared first; remote duplicates skipped
+    expect(warn).toHaveBeenCalled()
+    warn.mockRestore()
+  })
+
+  it("needsApproval can trust no remote annotation: { '*': true } with an allow-list", async () => {
+    const kit = new McpClientTools({
+      url: 'http://x.test/mcp',
+      fetch: listing(['search', 'delete_all']),
+      needsApproval: { search: false, '*': true },
+    })
+    const tools = await kit.loadTools({ extra: {} } as any)
+    expect(tools.map((t) => [t.name, t.needsApproval ?? false])).toEqual([
+      ['delete_all', true],
+      ['search', false],
+    ])
+  })
+
+  it('stops reading an SSE stream at the answer, and wraps read timeouts in McpClientError', async () => {
+    const encoder = new TextEncoder()
+    const openStream = (first?: string) =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            if (first) controller.enqueue(encoder.encode(first))
+            // never closed
+          },
+        }),
+        { headers: { 'content-type': 'text/event-stream' } },
+      )
+    const keepsOpen = async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body))
+      if (body.method === 'notifications/initialized') return new Response(null, { status: 202 })
+      const result =
+        body.method === 'initialize' ? { protocolVersion: '2025-06-18' } : { tools: [{ name: 't' }] }
+      return openStream(`data: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result })}\n\n`)
+    }
+    const started = Date.now()
+    const tools = await new McpClientTools({
+      url: 'http://x.test/mcp',
+      fetch: keepsOpen,
+      timeoutMs: 5000,
+    }).loadTools({
+      extra: {},
+    } as any)
+    expect(tools.map((t) => t.name)).toEqual(['t'])
+    expect(Date.now() - started).toBeLessThan(2000)
+
+    const silent = async () => openStream() // ignores the abort signal
+    const err = await new McpClientTools({ url: 'http://x.test/mcp', fetch: silent, timeoutMs: 50 })
+      .loadTools({ extra: {} } as any)
+      .catch((e) => e)
+    expect(err).toBeInstanceOf(McpClientError)
   })
 })

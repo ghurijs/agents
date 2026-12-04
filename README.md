@@ -250,7 +250,11 @@ await new CrmAgent().run('Find Ann', { user, context: { crmToken } })
 
 Tools come sorted by name, so the prompt prefix (and its cache) stays the same between runs. Redirects are not
 followed, answers are capped at `maxResponseBytes` (4 MiB), and a refused token fails the run with
-`McpClientError` (`status` 401). Any toolkit can load its tools per run like this by implementing
+`McpClientError` (`status` 401). **Set `checkUrl` whenever the URL is not a fixed, trusted one**: without it nothing
+stops a URL from reaching internal addresses on Node. `needsApproval: 'writes'` trusts the server's `readOnlyHint`
+annotations; for a server you don't control, confirm everything but an allow-list (`{ search: false, '*': true }`).
+A remote tool named like one of your tools is skipped (with a warning). The tools exist only inside a run (they
+hold its credentials): `getTools()` throws, and an `McpServer` cannot serve this toolkit. Any toolkit can load its tools per run like this by implementing
 `loadTools(ctx)`; `agent.loadTools(ctx)` returns a run's tools.
 
 ## 5. Custom tools

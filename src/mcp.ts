@@ -177,6 +177,11 @@ export class McpServer {
     const add = (entry: unknown, key?: string) => {
       if (isToolDecorator(entry)) out.push(standaloneTool(entry, key))
       else if (isAgentTool(entry)) out.push(entry)
+      else if (isToolkit(entry) && typeof entry.loadTools === 'function')
+        // Tools listed per run (a remote MCP server's) hold that run's credentials: never serve them to others.
+        throw new ImproperlyConfigured(
+          `MCP tools: ${key ? `'${key}'` : entry.constructor?.name} loads its tools per run (loadTools) and cannot be served by an McpServer.`,
+        )
       else if (isToolkit(entry)) out.push(...entry.getTools())
       else throw new TypeError(`MCP tools: unsupported entry ${key ? `'${key}'` : String(entry)}.`)
     }

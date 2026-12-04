@@ -537,7 +537,7 @@ export class Agent {
 
   /**
    * All tools of this agent, normalized (toolkits expanded, declared methods bound). A toolkit that loads its tools
-   * per run (`McpClientTools`) gives those of its last run: use `loadTools(ctx)` for a run's tools.
+   * per run (`McpClientTools`) has none outside a run and throws: use `loadTools(ctx)` for a run's tools.
    */
   getTools(): AgentTool[] {
     return this.collectTools(this.toolEntries().map(([entry, key]) => this.expandEntry(entry, key)))
@@ -548,14 +548,34 @@ export class Agent {
    * parallel. The order stays the declaration order, so a cached prompt prefix does not change between runs.
    */
   async loadTools(ctx: AgentRunContext): Promise<AgentTool[]> {
+    const entries = this.toolEntries()
+    const loaded = entries.map(([entry]) => isToolkit(entry) && typeof entry.loadTools === 'function')
     const groups = await Promise.all(
-      this.toolEntries().map(([entry, key]) =>
-        isToolkit(entry) && typeof entry.loadTools === 'function'
-          ? entry.loadTools(ctx)
-          : this.expandEntry(entry, key),
+      entries.map(([entry, key], i) =>
+        loaded[i] ? (entry as Toolkit).loadTools!(ctx) : this.expandEntry(entry, key),
       ),
     )
-    return this.collectTools(groups)
+    // Names the agent declares win: a loaded tool (a remote server's) that collides with one, with `find_tools` or
+    // with an earlier loaded tool is skipped with a warning instead of failing every run.
+    const taken = new Set<string>([
+      ...groups.filter((_, i) => !loaded[i]).flatMap((g) => g.map((t) => t.name)),
+      ...collectDeclaredTools(this).map((t) => t.name),
+      ...(toolSearchOptions(this.toolSearch) ? [FIND_TOOLS] : []),
+    ])
+    const kept = groups.map((group, i) => {
+      if (!loaded[i]) return group
+      return group.filter((t) => {
+        if (taken.has(t.name)) {
+          console.warn(
+            `[ghuri.agents] ${this.constructor.name}: skipped loaded tool '${t.name}' (name already used).`,
+          )
+          return false
+        }
+        taken.add(t.name)
+        return true
+      })
+    })
+    return this.collectTools(kept)
   }
 
   private toolEntries(): Array<[unknown, string | undefined]> {
