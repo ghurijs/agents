@@ -24,6 +24,19 @@
   prompt-cache hits. Saved history now loads back byte for byte. Read the parsed content with `message.parts()` or
   `message.toModelMessage()` (`loadMessages()` and the conversation API already do); `serializeContent()` and
   `parseContent()` are exported.
+- Conversations owned by something other than the auth user (#17), for services whose users are another product's
+  users. The conversation model (`AGENTS.CONVERSATION_MODEL`) declares its owner fields
+  (`static ownerFields = ['app', 'externalUser']`); `run()` / `stream()` / `enqueue()` take `owner`, a value for
+  each of them (`{ app: 'shop', externalUser: '42' }`). New conversations get them (and no `user`), and a
+  `conversationId` must match them (else `ConversationNotFound`). A conversation with an owner is never reachable
+  without it: not by an anonymous caller, not by `owner: null`, not by the account that created it. An incomplete
+  owner (a missing or empty field, an extra key, a lookup) is `InvalidConversationOwner` (401); a model without
+  `ownerFields` is `ImproperlyConfigured`. `Agent.getConversationOwner(user, request)` returns the owner when none
+  is passed, which the chat, conversation and MCP endpoints use; with `ownerFields` declared, those endpoints refuse
+  callers that are neither authenticated nor identified by an owner. Background jobs carry the owner resolved at
+  enqueue (`null` included). `getConversation()` / `createConversation()` take `{ owner }`; exported:
+  `ownerLookup()`, `conversationOwnerFields()`, `hasOwner()`, `unownedFilter()`, `InvalidConversationOwner`,
+  `ConversationOwner`.
 - Messages are saved step by step (#14): the input with the first step's messages, then each finished step (an
   assistant message and its tool results). A run that fails after a tool ran keeps the executed tool call in the
   history, so continuing the conversation does not repeat it; a run that fails before its first step saves nothing.

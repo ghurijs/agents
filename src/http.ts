@@ -17,7 +17,16 @@ import { APICallError } from 'ai'
 import type { Agent, AgentInput } from './agent'
 import { ModelResolutionError, UsageLimitExceeded } from './errors'
 import { McpServer, type McpServerOptions } from './mcp'
-import { ConversationNotFound, getConversation, memoryAvailable } from './memory'
+import {
+  ConversationNotFound,
+  type ConversationOwner,
+  conversationOwnerFields,
+  getConversation,
+  InvalidConversationOwner,
+  memoryAvailable,
+  ownerLookup,
+  unownedFilter,
+} from './memory'
 import { getConversationModel, Message } from './models'
 import { consumeAgentQueue } from './queue'
 import { agentsSettings, defaultPermissionClasses } from './settings'
@@ -119,6 +128,26 @@ abstract class AgentBaseView extends APIView {
     return super.performContentNegotiation(request, true)
   }
 
+  /**
+   * The request's conversation owner (`agent.getConversationOwner()`), or undefined for the auth user. With a
+   * conversation model that declares `ownerFields`, a request that is neither authenticated nor has an owner is
+   * refused (`NotAuthenticated`), and so is an incomplete owner.
+   */
+  protected async requestOwner(request: APIRequest): Promise<ConversationOwner | undefined> {
+    let owner: ConversationOwner | undefined
+    try {
+      owner = await this.agent.resolveOwner(request.user, { request })
+      if (owner) ownerLookup(owner)
+    } catch (err) {
+      if (err instanceof InvalidConversationOwner) throw new NotAuthenticated(err.message)
+      throw err
+    }
+    if (!owner && !request.user.isAuthenticated && memoryAvailable() && conversationOwnerFields()) {
+      throw new NotAuthenticated()
+    }
+    return owner
+  }
+
   protected requireMemory(): void {
     if (!memoryAvailable()) throw new NotFound('Conversation memory is not enabled (install AgentsConfig).')
   }
@@ -161,7 +190,9 @@ export class AgentChatView extends AgentBaseView {
     if (conversationId !== null && typeof conversationId !== 'string')
       throw new RestValidationError({ conversationId: ['Must be a string.'] })
     const input: AgentInput = message
-    const opts = { user: request.user, conversationId, request }
+    // Resolve (and check) the owner here, so an anonymous caller without one is refused like on the other views.
+    const owner = await this.requestOwner(request)
+    const opts = { user: request.user, conversationId, request, owner: owner ?? null }
     try {
       if (wantsStream(request)) {
         const stream = await this.agent.stream(input, opts)
@@ -195,14 +226,23 @@ function conversationJSON(c: any): Record<string, unknown> {
   }
 }
 
-/** `GET <name>/conversations/` — the requesting user's conversations with the agent (newest first). */
+/**
+ * `GET <name>/conversations/` — the requesting user's conversations with the agent (newest first); with
+ * `agent.getConversationOwner()`, the owner's.
+ */
 export class ConversationListView extends AgentBaseView {
   async get(request: APIRequest): Promise<APIResponse> {
     this.requireMemory()
-    if (!request.user.isAuthenticated) throw new NotAuthenticated()
+    const owner = await this.requestOwner(request)
+    if (!owner && !request.user.isAuthenticated) throw new NotAuthenticated()
     const limit = Math.min(Math.max(Number(request.query.limit) || 50, 1), 200)
     const offset = Math.max(Number(request.query.offset) || 0, 0)
-    const qs = getConversationModel().objects.filter({ agent: this.agentName, user: request.user.pk })
+    let qs = getConversationModel().objects.filter({
+      ...(owner ? ownerLookup(owner) : { user: request.user.pk }),
+      agent: this.agentName,
+    })
+    const unowned = owner ? undefined : unownedFilter()
+    if (unowned) qs = qs.filter(unowned)
     const [count, rows] = await Promise.all([
       qs.count(),
       qs.orderBy('-updatedAt').slice(offset, offset + limit),
@@ -219,9 +259,10 @@ export class ConversationListView extends AgentBaseView {
 export class ConversationDetailView extends AgentBaseView {
   protected async conversation(request: APIRequest, id: string): Promise<any> {
     this.requireMemory()
-    if (!request.user.isAuthenticated) throw new NotAuthenticated()
+    const owner = await this.requestOwner(request)
+    if (!owner && !request.user.isAuthenticated) throw new NotAuthenticated()
     try {
-      return await getConversation(this.agentName, id, request.user)
+      return await getConversation(this.agentName, id, request.user, { owner })
     } catch (err) {
       if (err instanceof ConversationNotFound) throw new NotFound(err.message)
       throw err

@@ -27,6 +27,7 @@ import {
 import { AgentError, ToolInputError } from './errors'
 import {
   ConversationNotFound,
+  type ConversationOwner,
   createConversation,
   getConversation,
   insertMessages,
@@ -100,6 +101,13 @@ export interface RunOptions {
    * id on every attempt.
    */
   runId?: string
+  /**
+   * Who owns the conversation when it is not the auth user: field values of the conversation model
+   * (`AGENTS.CONVERSATION_MODEL`), e.g. `{ app: 'shop', externalUser: '42' }`. A new conversation gets them; a
+   * `conversationId` must match them. Default: `agent.getConversationOwner(user, request)`; `null` forces the auth
+   * user.
+   */
+  owner?: ConversationOwner | null
 }
 
 /** Per-run state passed to `instructions(ctx)` and the hooks. */
@@ -112,6 +120,8 @@ export interface AgentRunContext {
   input: AgentInput
   conversationId?: string
   conversation?: Conversation
+  /** The conversation's owner lookup (`RunOptions.owner` / `getConversationOwner()`), when not the auth user. */
+  owner?: ConversationOwner
   /** Full prompt: stored history + the new messages. Hooks may edit it. */
   messages: ModelMessage[]
   /** The new messages of this run (saved to memory with the response). */
@@ -420,6 +430,28 @@ export class Agent {
     return typeof i === 'function' ? await i.call(this, ctx) : i
   }
 
+  /**
+   * Who owns this agent's conversations for `user`, when it is not the auth user: field values of the conversation
+   * model (`AGENTS.CONVERSATION_MODEL`), e.g. `{ app: request.header('x-app'), externalUser: user.externalId }`.
+   * Used by `run()`, `stream()`, `enqueue()`, the conversation endpoints and MCP when no `owner` option is given.
+   * Default: undefined (conversations belong to `user`, `AUTH_USER_MODEL`).
+   */
+  getConversationOwner(
+    _user: RequestUser,
+    _request?: APIRequest,
+  ): ConversationOwner | null | undefined | Promise<ConversationOwner | null | undefined> {
+    return undefined
+  }
+
+  /** `opts.owner`, else `getConversationOwner()`; undefined for the auth user. */
+  async resolveOwner(
+    user: RequestUser,
+    opts: { owner?: ConversationOwner | null; request?: APIRequest } = {},
+  ): Promise<ConversationOwner | undefined> {
+    const owner = opts.owner !== undefined ? opts.owner : await this.getConversationOwner(user, opts.request)
+    return owner ?? undefined
+  }
+
   /** All tools of this agent, normalized (toolkits expanded, declared methods bound). */
   getTools(): AgentTool[] {
     const out: AgentTool[] = []
@@ -534,6 +566,7 @@ export class Agent {
     // Resolve the model first: a missing provider / key / binding must not leave an empty conversation behind.
     const model = await resolveModel(this.model, undefined, { agent: agentName, user })
     const useMemory = opts.memory ?? (this.memory !== false && memoryAvailable())
+    const owner = await this.resolveOwner(user, opts)
     let conversation: Conversation | undefined
     let history: ModelMessage[] = []
     if (opts.conversationId) {
@@ -542,10 +575,13 @@ export class Agent {
           'conversationId requires the agents app: add AgentsConfig to INSTALLED_APPS.',
         )
       }
-      conversation = await getConversation(agentName, opts.conversationId, user)
+      conversation = await getConversation(agentName, opts.conversationId, user, { owner })
       history = await loadMessages(conversation)
     } else if (useMemory) {
-      conversation = await createConversation(agentName, user, { title: opts.title ?? titleFrom(input) })
+      conversation = await createConversation(agentName, user, {
+        title: opts.title ?? titleFrom(input),
+        owner,
+      })
     }
     const newMessages: ModelMessage[] =
       typeof input === 'string' ? [{ role: 'user', content: input }] : [...input]
@@ -557,6 +593,7 @@ export class Agent {
       input,
       conversation,
       conversationId: conversation ? String(conversation.pk) : undefined,
+      ...(owner ? { owner } : {}),
       messages: [...history, ...newMessages],
       newMessages,
       signal: opts.signal,

@@ -94,6 +94,7 @@ describe('agents on @ghuri/tasks', () => {
           userId: alice.id,
           conversationId,
           runId: expect.any(String),
+          owner: null,
         },
       ])
       expect(await Conversation.objects.filter({ id: conversationId }).count()).toBe(1)

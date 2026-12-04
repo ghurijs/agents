@@ -53,6 +53,7 @@ for (const using of backends) {
           userId: alice.id,
           conversationId,
           runId: expect.any(String),
+          owner: null,
         },
       ])
       expect(await Conversation.objects.filter({ id: conversationId }).count()).toBe(1)
