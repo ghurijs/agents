@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.7
 
 - `ModelTools` on a model with a composite primary key supports `list` and `create`; `retrieve`, `update` and
   `delete` (which look objects up by `pk`) throw `ImproperlyConfigured` when the tools are built.
