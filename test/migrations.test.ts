@@ -69,6 +69,18 @@ describe('agents migrations', () => {
     ])
   })
 
+  it('ships 0006_message_text: message content as JSON text', async () => {
+    const loader = await MigrationLoader.load({ connection: null })
+    const m = loader.getMigration('agents', '0006_message_text')
+    expect([...(loader.graph.parents.get('agents.0006_message_text') ?? [])]).toEqual([
+      'agents.0005_cache_cost',
+    ])
+    expect(m.operations.map((o) => o.describe())).toEqual([
+      'Alter field content on message',
+      'Raw TypeScript operation',
+    ])
+  })
+
   it('has no changes missing from the migrations', async () => {
     const res = await makeMigrations({ appLabels: ['agents'], check: true, write: false })
     expect(res.migrations.map((g) => g.migration.operations.map((o) => o.describe()))).toEqual([])
@@ -82,6 +94,7 @@ describe('agents migrations', () => {
       ['agents', '0003_usage', true],
       ['agents', '0004_message_run_id', true],
       ['agents', '0005_cache_cost', true],
+      ['agents', '0006_message_text', true],
     ])
     const user = await makeUser('migrated')
     const conv = await Conversation.objects.create({ agent: 'support', user } as any)

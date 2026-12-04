@@ -18,6 +18,12 @@
   `Agent.instructions`, `getInstructions()` and the `instructions` passed to `callSettings()` are now
   `AgentInstructions` (a string or system messages) instead of `string`; an override that concatenates them as
   strings must handle messages (`appendInstructions()` does).
+- **Changed:** `Message.content` is JSON text (`TextField`) instead of a `JSONField` (#19; migration
+  `0006_message_text` converts existing rows). On Postgres the `jsonb` column reordered object keys, so a replayed
+  tool result or thinking block could differ from what was sent, breaking Anthropic's thinking-block signatures and
+  prompt-cache hits. Saved history now loads back byte for byte. Read the parsed content with `message.parts()` or
+  `message.toModelMessage()` (`loadMessages()` and the conversation API already do); `serializeContent()` and
+  `parseContent()` are exported.
 - Messages are saved step by step (#14): the input with the first step's messages, then each finished step (an
   assistant message and its tool results). A run that fails after a tool ran keeps the executed tool call in the
   history, so continuing the conversation does not repeat it; a run that fails before its first step saves nothing.

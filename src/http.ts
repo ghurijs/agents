@@ -237,7 +237,7 @@ export class ConversationDetailView extends AgentBaseView {
       .orderBy('id')
     return new APIResponse({
       ...conversationJSON(conv),
-      messages: rows.map((m) => ({ id: m.pk, role: m.role, content: m.content, createdAt: m.createdAt })),
+      messages: rows.map((m) => ({ id: m.pk, role: m.role, content: m.parts(), createdAt: m.createdAt })),
     })
   }
 
