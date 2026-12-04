@@ -52,7 +52,7 @@ for (const using of backends) {
           input: 'do it later',
           userId: alice.id,
           conversationId,
-          after: 0,
+          runId: expect.any(String),
         },
       ])
       expect(await Conversation.objects.filter({ id: conversationId }).count()).toBe(1)

@@ -48,6 +48,13 @@ describe('agents migrations', () => {
     expect(Usage._meta.uniqueTogether).toEqual([['scope', 'key', 'period', 'start']])
   })
 
+  it('ships 0004_message_run_id: the run that saved each message', async () => {
+    const loader = await MigrationLoader.load({ connection: null })
+    const m = loader.getMigration('agents', '0004_message_run_id')
+    expect([...(loader.graph.parents.get('agents.0004_message_run_id') ?? [])]).toEqual(['agents.0003_usage'])
+    expect(m.operations.map((o) => o.describe())).toEqual(['Add field runId to message'])
+  })
+
   it('has no changes missing from the migrations', async () => {
     const res = await makeMigrations({ appLabels: ['agents'], check: true, write: false })
     expect(res.migrations.map((g) => g.migration.operations.map((o) => o.describe()))).toEqual([])
@@ -59,6 +66,7 @@ describe('agents migrations', () => {
       ['agents', '0001_initial', true],
       ['agents', '0002_run', true],
       ['agents', '0003_usage', true],
+      ['agents', '0004_message_run_id', true],
     ])
     const user = await makeUser('migrated')
     const conv = await Conversation.objects.create({ agent: 'support', user } as any)

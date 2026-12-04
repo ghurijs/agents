@@ -16,20 +16,21 @@ import {
   type LanguageModel,
   type LanguageModelUsage,
   type ModelMessage,
+  NoOutputGeneratedError,
   type StreamTextResult,
   stepCountIs,
   streamText,
   type ToolSet,
   type UIMessageChunk,
 } from 'ai'
-import { ToolInputError } from './errors'
+import { AgentError, ToolInputError } from './errors'
 import {
   ConversationNotFound,
   createConversation,
   getConversation,
+  insertMessages,
   loadMessages,
   memoryAvailable,
-  saveMessages,
   titleFrom,
 } from './memory'
 import type { Conversation } from './models'
@@ -86,12 +87,19 @@ export interface RunOptions {
   context?: Record<string, unknown>
   /** Title for a new conversation (default: from the first message). */
   title?: string
+  /**
+   * Id written on the messages this run saves (`Message.runId`; default: a new UUID). Background jobs pass the same
+   * id on every attempt.
+   */
+  runId?: string
 }
 
 /** Per-run state passed to `instructions(ctx)` and the hooks. */
 export interface AgentRunContext {
   agent: Agent
   agentName: string
+  /** This run's id, written on the messages it saves (`Message.runId`). */
+  runId: string
   user: RequestUser
   input: AgentInput
   conversationId?: string
@@ -163,6 +171,7 @@ export class MessageRecorder {
   constructor(
     readonly conversation: Conversation,
     readonly input: ModelMessage[],
+    readonly runId?: string,
   ) {}
 
   /** The run's response messages so far (the AI SDK's `responseMessages` in `prepareStep`). */
@@ -171,9 +180,13 @@ export class MessageRecorder {
     return this.flush()
   }
 
-  /** A step ended with these messages. */
-  addStep(messages: ReadonlyArray<ModelMessage> | undefined): Promise<void> {
-    if (messages?.length) this.response = [...this.response, ...messages]
+  /**
+   * A step ended with these messages. A step that ended with a provider error keeps only its tool calls and their
+   * results (tools may have run); its text is cut off and is not saved.
+   */
+  addStep(messages: ReadonlyArray<ModelMessage> | undefined, finishReason?: string): Promise<void> {
+    const kept = finishReason === 'error' ? withoutPartialText(messages ?? []) : (messages ?? [])
+    if (kept.length) this.response = [...this.response, ...kept]
     return this.flush()
   }
 
@@ -200,10 +213,39 @@ export class MessageRecorder {
   private async write(force: boolean): Promise<void> {
     const fresh = this.response.slice(this.saved)
     if (!fresh.length && (this.inputSaved || !force)) return
-    await saveMessages(this.conversation, this.inputSaved ? fresh : [...this.input, ...fresh])
+    await insertMessages(this.conversation, this.inputSaved ? fresh : [...this.input, ...fresh], {
+      runId: this.runId,
+    })
+    // Counted as saved before `updatedAt` is touched: a failure there must not insert them again.
     this.saved += fresh.length
     this.inputSaved = true
+    try {
+      await this.conversation.save({ updateFields: ['updatedAt'] })
+    } catch (err) {
+      console.error("[ghuri.agents] could not update the conversation's updatedAt:", err)
+    }
   }
+}
+
+/** The messages of a step cut off by a provider error: tool calls and tool results only, no partial text. */
+function withoutPartialText(messages: ReadonlyArray<ModelMessage>): ModelMessage[] {
+  const out: ModelMessage[] = []
+  for (const m of messages) {
+    if (m.role === 'tool') out.push(m)
+    else if (m.role === 'assistant' && Array.isArray(m.content)) {
+      const calls = m.content.filter((p: any) => p?.type === 'tool-call')
+      if (calls.length) out.push({ ...m, content: calls } as ModelMessage)
+    }
+  }
+  return out
+}
+
+/** The parts of an AI SDK step result agents read. */
+interface StepLike {
+  stepNumber?: number
+  usage?: LanguageModelUsage
+  finishReason?: string
+  response?: { messages?: ModelMessage[] }
 }
 
 const TOOL_SEARCH_NOTE =
@@ -464,6 +506,7 @@ export class Agent {
     const ctx: AgentRunContext = {
       agent: this,
       agentName,
+      runId: opts.runId ?? crypto.randomUUID(),
       user,
       input,
       conversation,
@@ -493,7 +536,7 @@ export class Agent {
       startedAt: Date.now(),
       usage,
       ...(search ? { search } : {}),
-      ...(conversation ? { recorder: new MessageRecorder(conversation, newMessages) } : {}),
+      ...(conversation ? { recorder: new MessageRecorder(conversation, newMessages, ctx.runId) } : {}),
     }
   }
 
@@ -564,8 +607,8 @@ export class Agent {
         : {}),
       ...(recorder
         ? {
-            onStepEnd: (step: { response?: { messages?: ModelMessage[] } }) =>
-              inContext(p.ghuri, () => recorder.addStep(step.response?.messages)),
+            onStepEnd: (step: StepLike) =>
+              inContext(p.ghuri, () => recorder.addStep(step.response?.messages, step.finishReason)),
           }
         : {}),
     }
@@ -666,14 +709,20 @@ export class Agent {
     const p = await this.prepare(input, opts)
     const settings = this.callSettings(p)
     // `streamText` reports provider errors only to `onError`; its promises then reject with a generic
-    // `NoOutputGeneratedError` (or resolve with `finishReason: 'error'`). Keep the real error for `done`.
+    // `NoOutputGeneratedError`, or resolve (a later step failed, or `finishReason: 'error'`). Keep the real error for
+    // `done`. An error followed by a successful step (a stream retry recovered) does not fail the run.
     const failure: { error?: unknown } = {}
     const onError = settings.onError as ((event: { error: unknown }) => unknown) | undefined
+    const onStepEnd = settings.onStepEnd as ((step: StepLike) => unknown) | undefined
     const result = streamText({
       ...settings,
       onError: (event: { error: unknown }) => {
-        if (!('error' in failure)) failure.error = event.error
+        failure.error = event.error
         return onError?.(event)
+      },
+      onStepEnd: (step: StepLike) => {
+        if (step.finishReason !== 'error') delete failure.error
+        return onStepEnd?.(step)
       },
     } as any) as StreamTextResult<ToolSet, any, any>
     const done = (async () => {
@@ -688,9 +737,15 @@ export class Agent {
           result.steps,
         ])) as typeof parts
       } catch (err) {
-        throw await inContext(p.ghuri, () => this.fail(p, 'error' in failure ? failure.error : err))
+        const real = NoOutputGeneratedError.isInstance(err) && 'error' in failure ? failure.error : err
+        throw await inContext(p.ghuri, () => this.fail(p, real))
       }
-      if ('error' in failure) throw await inContext(p.ghuri, () => this.fail(p, failure.error))
+      if ('error' in failure || parts[4] === 'error') {
+        const error =
+          'error' in failure ? failure.error : new AgentError('The model stream ended with an error.')
+        failure.error = error
+        throw await inContext(p.ghuri, () => this.fail(p, error))
+      }
       const [text, responseMessages, content, usage, finishReason, steps] = parts
       return inContext(p.ghuri, () =>
         this.finish(p, {

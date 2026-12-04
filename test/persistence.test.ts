@@ -5,6 +5,7 @@ import { z } from 'zod'
 import {
   Agent,
   AgentRouter,
+  Conversation,
   loadMessages,
   Message,
   Run,
@@ -145,7 +146,7 @@ for (const using of backends) {
       const router = new AgentRouter().register('job', Job)
       try {
         const { conversationId } = await router.create('job').enqueue('note hello', { user: alice })
-        expect(sent[0]).toMatchObject({ conversationId, after: 0 })
+        expect(sent[0]).toMatchObject({ conversationId, runId: expect.any(String) })
         attempt = 0 // the enqueueing instance does not count
         router.consumeQueue('jobs')
         const [handler] = taskHandlers.queuesFor('jobs')
@@ -173,6 +174,172 @@ for (const using of backends) {
         taskHandlers.clear()
         delete h.env.AGENTS_QUEUE
       }
+    })
+
+    it('two jobs on one conversation each run their own input (review #4)', async () => {
+      const alice = await makeUser('alice')
+      const sent: any[] = []
+      h.env.AGENTS_QUEUE = { send: async (body: unknown) => void sent.push(body) }
+      const prompts: string[] = []
+      class Echo extends Agent {
+        override permissionClasses = []
+        override model = scriptedModel([
+          (prompt) => {
+            const last = prompt.filter((m: any) => m.role === 'user').at(-1)
+            const text = last.content.map((p: any) => p.text).join('')
+            prompts.push(text)
+            return [{ type: 'text', text: `echo ${text}` }]
+          },
+        ])
+      }
+      const router = new AgentRouter().register('echo', Echo)
+      try {
+        const first = await router.create('echo').enqueue('one', { user: alice })
+        await router.create('echo').enqueue('two', { user: alice, conversationId: first.conversationId })
+        expect(sent[0].runId).not.toBe(sent[1].runId)
+        router.consumeQueue('jobs')
+        const [handler] = taskHandlers.queuesFor('jobs')
+        for (const body of sent) {
+          const msg = { id: '1', timestamp: new Date(), body, ack: vi.fn(), retry: vi.fn() }
+          await handler({ queue: 'jobs', messages: [msg], ackAll: vi.fn(), retryAll: vi.fn() }, h.ctx)
+          expect(msg.ack).toHaveBeenCalled()
+        }
+        expect(prompts).toEqual(['one', 'two'])
+        expect((await loadMessages(first.conversationId!)).map((m) => m.content)).toEqual([
+          'one',
+          [{ type: 'text', text: 'echo one' }],
+          'two',
+          [{ type: 'text', text: 'echo two' }],
+        ])
+      } finally {
+        taskHandlers.clear()
+        delete h.env.AGENTS_QUEUE
+      }
+    })
+
+    it('a job retry does not continue after someone else went on in the conversation (review #4)', async () => {
+      const alice = await makeUser('alice')
+      const sent: any[] = []
+      h.env.AGENTS_QUEUE = { send: async (body: unknown) => void sent.push(body) }
+      const seen = { calls: 0 }
+      let attempt = 0
+      class Job extends writer([], seen) {
+        override model = scriptedModel(
+          ++attempt === 1
+            ? writeThenFail([{ type: 'throw', error: overloaded() }])
+            : [[{ type: 'text', text: 'ok' }]],
+        )
+      }
+      const router = new AgentRouter().register('job', Job)
+      try {
+        const { conversationId } = await router.create('job').enqueue('note hello', { user: alice })
+        attempt = 0
+        router.consumeQueue('jobs')
+        const [handler] = taskHandlers.queuesFor('jobs')
+        const deliver = async () => {
+          const msg = { id: '1', timestamp: new Date(), body: sent[0], ack: vi.fn(), retry: vi.fn() }
+          vi.spyOn(console, 'error').mockImplementation(() => {})
+          vi.spyOn(console, 'warn').mockImplementation(() => {})
+          await handler({ queue: 'jobs', messages: [msg], ackAll: vi.fn(), retryAll: vi.fn() }, h.ctx)
+          vi.restoreAllMocks()
+          return msg
+        }
+        expect((await deliver()).retry).toHaveBeenCalled()
+        await new Job().run('meanwhile', { user: alice, conversationId }) // the user goes on
+        const before = (await loadMessages(conversationId!)).length
+        expect((await deliver()).ack).toHaveBeenCalled()
+        expect((await loadMessages(conversationId!)).length).toBe(before)
+        expect(seen.calls).toBe(1)
+      } finally {
+        taskHandlers.clear()
+        delete h.env.AGENTS_QUEUE
+      }
+    })
+
+    it('a step cut off by an error chunk keeps its tool calls but not its partial text (review #5)', async () => {
+      const alice = await makeUser('alice')
+      const seen = { calls: 0 }
+      const Writer = writer(
+        [
+          [{ type: 'tool-call', toolName: 'write', input: { text: 'hello' } }],
+          [
+            { type: 'text', text: 'Half an ans' },
+            { type: 'error', error: new Error('overloaded') },
+          ],
+        ],
+        seen,
+      )
+      const stream = await new Writer().stream('note', { user: alice })
+      for await (const _ of stream.textStream) {
+        // drain
+      }
+      await expect(stream.done).rejects.toThrow('overloaded')
+      const history = await loadMessages(stream.conversationId!)
+      expect(history.map((m) => m.role)).toEqual(['user', 'assistant', 'tool'])
+      expect(JSON.stringify(history)).not.toContain('Half an ans')
+
+      const Cut = writer([
+        [
+          { type: 'text', text: 'Half' },
+          { type: 'error', error: new Error('overloaded') },
+        ],
+      ])
+      const s2 = await new Cut().stream('hi', { user: alice })
+      for await (const _ of s2.textStream) {
+        // drain
+      }
+      await expect(s2.done).rejects.toThrow('overloaded')
+      expect(await loadMessages(s2.conversationId!)).toEqual([]) // nothing happened: nothing saved
+    })
+
+    it('an error a stream retry recovered from does not fail the run (review #6)', async () => {
+      const alice = await makeUser('alice')
+      let after = 0
+      class Hooked extends writer([
+        [{ type: 'error', error: new Error('overloaded') }],
+        [{ type: 'text', text: 'recovered' }],
+      ]) {
+        protected override callSettings(p: any) {
+          return { ...super.callSettings(p), streamRetries: 1 }
+        }
+        override async afterRun() {
+          after++
+        }
+      }
+      const stream = await new Hooked().stream('hi', { user: alice })
+      let text = ''
+      for await (const d of stream.textStream) text += d
+      expect(text).toBe('recovered')
+      const r = await stream.done
+      expect(r.text).toBe('recovered')
+      expect(after).toBe(1)
+    })
+
+    it('messages are not inserted twice when touching the conversation fails (review #9)', async () => {
+      const alice = await makeUser('alice')
+      const save = Conversation.prototype.save
+      let failed = false
+      vi.spyOn(Conversation.prototype, 'save').mockImplementation(function (this: any, ...args: any[]) {
+        if (!failed && args[0]?.updateFields?.includes('updatedAt')) {
+          failed = true
+          return Promise.reject(new Error('db hiccup'))
+        }
+        return (save as any).apply(this, args)
+      })
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      const Writer = writer([
+        [{ type: 'tool-call', toolName: 'write', input: { text: 'a' } }],
+        [{ type: 'text', text: 'Done.' }],
+      ])
+      const r = await new Writer().run('note', { user: alice })
+      vi.restoreAllMocks()
+      expect(failed).toBe(true)
+      expect((await loadMessages(r.conversationId!)).map((m) => m.role)).toEqual([
+        'user',
+        'assistant',
+        'tool',
+        'assistant',
+      ])
     })
 
     it('stream(): done rejects with the provider error, not NoOutputGeneratedError', async () => {

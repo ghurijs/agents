@@ -119,6 +119,11 @@ export class Message extends Model({
   conversation: new ForeignKey(conversationModel, { onDelete: CASCADE, relatedName: 'messages' }),
   role: new CharField({ maxLength: 20, choices: MESSAGE_ROLES.map((r) => [r, r] as [string, string]) }),
   content: new JSONField({ null: true }),
+  /**
+   * The run that saved the message (`AgentRunContext.runId`). A background job keeps one id across its attempts,
+   * so a retry finds what its own failed attempt saved.
+   */
+  runId: new UUIDField({ null: true, blank: true, dbIndex: true, editable: false }),
   createdAt: new DateTimeField({ autoNowAdd: true }),
 }) {
   declare static objects: Manager<Message>

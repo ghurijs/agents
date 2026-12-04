@@ -442,8 +442,8 @@ taskResult.returnValue                     // { conversationId, text, finishReas
 
 The task reloads the user (`AUTH_USER_MODEL`), runs the agent and stores the result in the conversation (created
 up front so you can poll `GET …/conversations/<id>/`). A failing run is tried 3 times; a retry continues after the steps
-the failed attempt saved (the job records where the conversation ended), so it neither duplicates the input nor
-repeats tool calls that already ran. Agents are found by the name they were registered with on
+its own failed attempt saved (messages carry the job's `runId`), so it neither duplicates the input nor repeats
+tool calls that already ran. Agents are found by the name they were registered with on
 an `AgentRouter` (or `registerAgent(name, AgentClass)`). `AGENTS.TASK` sets the task's `backend`, `queueName` and
 `priority`.
 

@@ -3,7 +3,7 @@
 // that. On Workers a dynamic import of a package that is not installed breaks the bundle, so there is no import.
 import { apps, ImproperlyConfigured } from '@ghuri/core'
 import type { Agent, AgentInput } from './agent'
-import { createConversation, lastMessageId, memoryAvailable, ownerPk, titleFrom } from './memory'
+import { createConversation, memoryAvailable, ownerPk, titleFrom } from './memory'
 import { type EnqueueOptions, loadJobUser, runJob } from './queue'
 import { agentsSettings } from './settings'
 
@@ -21,8 +21,8 @@ export interface AgentTaskJob {
   userId: unknown
   conversationId?: string
   context?: Record<string, unknown>
-  /** Id of the conversation's last message when the job was enqueued: a retry continues after it. */
-  after?: number
+  /** The job's run id, the same on every attempt: a retry continues what its own attempt saved. */
+  runId?: string
 }
 
 /** What the `agents.run` task returns (its `TaskResult.returnValue`). */
@@ -175,7 +175,8 @@ export async function enqueueAsTask(
     agent: agent.getName(),
     input,
     userId: ownerPk(opts.user),
-    ...(conversationId ? { conversationId, after: await lastMessageId(conversationId) } : {}),
+    runId: crypto.randomUUID(),
+    ...(conversationId ? { conversationId } : {}),
     ...(opts.context ? { context: opts.context } : {}),
   })
   return { conversationId, taskResult, taskResultId: taskResult.id }
