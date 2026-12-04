@@ -14,7 +14,10 @@
 - `instructions` may be AI SDK system messages (#18): `{ role: 'system', content, providerOptions }` (or an array,
   or a function returning them), so a prompt-cache breakpoint can follow the tools and instructions
   (`providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } }`). The `toolSearch` note joins the last
-  system message, before its breakpoint. `AgentInstructions` is exported.
+  system message, before its breakpoint. `AgentInstructions` is exported. **Breaking for subclasses:**
+  `Agent.instructions`, `getInstructions()` and the `instructions` passed to `callSettings()` are now
+  `AgentInstructions` (a string or system messages) instead of `string`; an override that concatenates them as
+  strings must handle messages (`appendInstructions()` does).
 - Messages are saved step by step (#14): the input with the first step's messages, then each finished step (an
   assistant message and its tool results). A run that fails after a tool ran keeps the executed tool call in the
   history, so continuing the conversation does not repeat it; a run that fails before its first step saves nothing.

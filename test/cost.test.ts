@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import {
   Agent,
+  appendInstructions,
   callCost,
   Run,
   type RunFinishedArgs,
@@ -229,5 +230,30 @@ describe('instructions as system messages (prompt-cache breakpoint)', () => {
     expect(system[0].content).toBe('You are a clock.')
     expect(system[1].content).toMatch(/^Static rules\.\n\nNot every tool is loaded yet\./)
     expect(system[1].providerOptions).toEqual(cache)
+  })
+})
+
+describe('appendInstructions() (review #12: instructions may be system messages)', () => {
+  it('appends to a string, or to the last system message keeping its providerOptions', () => {
+    expect(appendInstructions(undefined, 'B')).toBe('B')
+    expect(appendInstructions('A', 'B')).toBe('A\n\nB')
+    const cache = { anthropic: { cacheControl: { type: 'ephemeral' } } }
+    expect(appendInstructions({ role: 'system', content: 'A', providerOptions: cache }, 'B')).toEqual({
+      role: 'system',
+      content: 'A\n\nB',
+      providerOptions: cache,
+    })
+    expect(
+      appendInstructions(
+        [
+          { role: 'system', content: 'A' },
+          { role: 'system', content: 'C' },
+        ],
+        'B',
+      ),
+    ).toEqual([
+      { role: 'system', content: 'A' },
+      { role: 'system', content: 'C\n\nB' },
+    ])
   })
 })

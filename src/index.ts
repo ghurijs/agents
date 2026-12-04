@@ -8,6 +8,7 @@ export {
   type AgentRunContext,
   type AgentRunResult,
   AgentStream,
+  appendInstructions,
   type EnqueueResult,
   type RunOptions,
   type ToolCallInfo,
