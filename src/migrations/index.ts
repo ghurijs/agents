@@ -3,8 +3,9 @@ import m0001_initial from './0001_initial'
 import m0002_run from './0002_run'
 import m0003_usage from './0003_usage'
 import m0004_message_run_id from './0004_message_run_id'
+import m0005_cache_cost from './0005_cache_cost'
 
-export { m0001_initial, m0002_run, m0003_usage, m0004_message_run_id }
+export { m0001_initial, m0002_run, m0003_usage, m0004_message_run_id, m0005_cache_cost }
 
 /** Every migration of this app by name, in order. */
 export const migrations = {
@@ -12,4 +13,5 @@ export const migrations = {
   '0002_run': m0002_run,
   '0003_usage': m0003_usage,
   '0004_message_run_id': m0004_message_run_id,
+  '0005_cache_cost': m0005_cache_cost,
 }

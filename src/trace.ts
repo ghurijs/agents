@@ -4,6 +4,7 @@ import type { Agent, AgentRunContext, AgentRunResult } from './agent'
 import { captureCarried } from './carry'
 import { memoryAvailable } from './memory'
 import { Run } from './models'
+import type { StepUsage } from './pricing'
 import { agentsSettings } from './settings'
 
 /** Arguments of `runFinished` (the sender is the agent's class). */
@@ -17,6 +18,12 @@ export interface RunFinishedArgs {
   result?: AgentRunResult
   /** Why the run failed (model or provider error). */
   error?: unknown
+  /** Usage and cost of every model call; for a failed run, of the steps that finished. */
+  stepUsage: StepUsage[]
+  /** The run's token usage (for a failed run: the sum of its finished steps). */
+  usage: LanguageModelUsage
+  /** US dollars at `AGENTS.PRICES`; null without a price for the model. */
+  cost: number | null
   durationMs: number
   /** The `Run` row, when `AGENTS.TRACE_RUNS` is on and it was saved. */
   run?: Run
@@ -73,6 +80,7 @@ function usageFields(usage: LanguageModelUsage | undefined): Record<string, unkn
     inputTokens: count(usage.inputTokens),
     outputTokens: count(usage.outputTokens),
     cachedInputTokens: count(usage.inputTokenDetails?.cacheReadTokens),
+    cacheWriteTokens: count(usage.inputTokenDetails?.cacheWriteTokens),
     usage: jsonSafe(usage),
   }
 }
@@ -94,8 +102,10 @@ async function saveRun(args: Omit<RunFinishedArgs, 'run'>, messages: boolean): P
       ...(ctx.user?.isAuthenticated && ctx.user.pk !== null ? { userId: ctx.user.pk } : {}),
       status: error ? 'error' : 'ok',
       finishReason: (result?.finishReason ?? '').slice(0, 30),
-      steps: result?.steps ?? 0,
-      ...usageFields(result?.usage),
+      steps: result?.steps ?? args.stepUsage.length,
+      ...usageFields(args.usage),
+      cost: args.cost === null ? null : args.cost.toFixed(8),
+      stepUsage: jsonSafe(args.stepUsage) ?? [],
       toolCalls: (result?.toolCalls ?? []).map((c) => ({
         toolName: c.toolName,
         input: jsonSafe(c.input),

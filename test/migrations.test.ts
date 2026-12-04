@@ -55,6 +55,20 @@ describe('agents migrations', () => {
     expect(m.operations.map((o) => o.describe())).toEqual(['Add field runId to message'])
   })
 
+  it('ships 0005_cache_cost: cache-write tokens, cost and per-step usage', async () => {
+    const loader = await MigrationLoader.load({ connection: null })
+    const m = loader.getMigration('agents', '0005_cache_cost')
+    expect([...(loader.graph.parents.get('agents.0005_cache_cost') ?? [])]).toEqual([
+      'agents.0004_message_run_id',
+    ])
+    expect(m.operations.map((o) => o.describe())).toEqual([
+      'Add field cacheWriteTokens to run',
+      'Add field cost to run',
+      'Add field stepUsage to run',
+      'Add field cacheWriteTokens to usage',
+    ])
+  })
+
   it('has no changes missing from the migrations', async () => {
     const res = await makeMigrations({ appLabels: ['agents'], check: true, write: false })
     expect(res.migrations.map((g) => g.migration.operations.map((o) => o.describe()))).toEqual([])
@@ -67,6 +81,7 @@ describe('agents migrations', () => {
       ['agents', '0002_run', true],
       ['agents', '0003_usage', true],
       ['agents', '0004_message_run_id', true],
+      ['agents', '0005_cache_cost', true],
     ])
     const user = await makeUser('migrated')
     const conv = await Conversation.objects.create({ agent: 'support', user } as any)

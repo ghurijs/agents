@@ -246,8 +246,10 @@ for (const using of backends) {
           inputTokens: 10,
           outputTokens: 5,
           cachedInputTokens: 0,
+          cacheWriteTokens: 0,
           totalTokens: 15,
         })
+        expect(recorded[0].cost).toBeNull()
       } finally {
         usageRecorded.disconnect(receiver)
       }
@@ -273,9 +275,15 @@ for (const using of backends) {
           inputTokens: 4,
           outputTokens: 2,
           totalTokens: 9,
-          inputTokenDetails: { cacheReadTokens: 3 },
+          inputTokenDetails: { cacheReadTokens: 3, cacheWriteTokens: 1 },
         } as any),
-      ).toEqual({ inputTokens: 4, outputTokens: 2, cachedInputTokens: 3, totalTokens: 9 })
+      ).toEqual({
+        inputTokens: 4,
+        outputTokens: 2,
+        cachedInputTokens: 3,
+        cacheWriteTokens: 1,
+        totalTokens: 9,
+      })
       expect(usageTokens(undefined).totalTokens).toBe(0)
     })
 

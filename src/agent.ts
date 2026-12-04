@@ -18,6 +18,7 @@ import {
   type ModelMessage,
   NoOutputGeneratedError,
   type StreamTextResult,
+  type SystemModelMessage,
   stepCountIs,
   streamText,
   type ToolSet,
@@ -34,6 +35,7 @@ import {
   titleFrom,
 } from './memory'
 import type { Conversation } from './models'
+import { type StepUsage, stepCost, sumUsage, totalCost } from './pricing'
 import { resolveModel } from './providers'
 import { type EnqueueOptions, enqueueRun } from './queue'
 import { agentsSettings, DEFAULT_MAX_STEPS, defaultPermissionClasses } from './settings'
@@ -70,6 +72,12 @@ export type ToolsInput = ToolEntry[] | Record<string, ToolEntry>
 
 /** Input of a run: a user message, or AI SDK model messages to append. */
 export type AgentInput = string | ModelMessage[]
+
+/**
+ * System instructions: a string, or AI SDK system messages, which can carry `providerOptions` such as a prompt-cache
+ * breakpoint (`{ anthropic: { cacheControl: { type: 'ephemeral' } } }`).
+ */
+export type AgentInstructions = string | SystemModelMessage | SystemModelMessage[]
 
 export interface RunOptions {
   /** The user the agent acts for; every tool runs with this user's permissions (default: anonymous). */
@@ -131,6 +139,10 @@ export interface AgentRunResult {
   usage: LanguageModelUsage
   finishReason: string
   steps: number
+  /** Usage and cost of every model call (step), in order. */
+  stepUsage: StepUsage[]
+  /** US dollars at `AGENTS.PRICES` (the sum of the steps); null without a price for the model. */
+  cost: number | null
   conversationId?: string
 }
 
@@ -144,7 +156,9 @@ export interface ToolCallInfo {
 interface Prepared {
   ctx: AgentRunContext
   model: LanguageModel
-  instructions?: string
+  /** `'<provider>:<model-id>'` of the run's model (prices, traces). */
+  modelLabel: string
+  instructions?: AgentInstructions
   tools: ToolSet
   ghuri?: GhuriContext
   /** `Date.now()` when the run started (after permissions and model resolution). */
@@ -155,6 +169,8 @@ interface Prepared {
   usage: UsageSubject[]
   /** Saves the run's messages step by step (with memory). */
   recorder?: MessageRecorder
+  /** Usage of the steps that finished so far. */
+  stepUsage: StepUsage[]
 }
 
 /**
@@ -258,6 +274,20 @@ interface StepLike {
   response?: { messages?: ModelMessage[] }
 }
 
+/** Add a paragraph to instructions; with system messages, to the last one (before its cache breakpoint). */
+export function appendInstructions(
+  instructions: AgentInstructions | undefined,
+  text: string,
+): AgentInstructions {
+  if (!instructions) return text
+  if (typeof instructions === 'string') return `${instructions}\n\n${text}`
+  const messages = Array.isArray(instructions) ? [...instructions] : [instructions]
+  if (!messages.length) return text
+  const last = messages[messages.length - 1]
+  messages[messages.length - 1] = { ...last, content: `${last.content}\n\n${text}` }
+  return Array.isArray(instructions) ? messages : messages[0]
+}
+
 const TOOL_SEARCH_NOTE =
   'Not every tool is loaded yet. When you need a tool you do not have, call find_tools first, then use the tools it loads.'
 
@@ -319,8 +349,14 @@ export class Agent {
 
   /** `'provider:model-id'` or an AI SDK `LanguageModel` (default `AGENTS.DEFAULT_MODEL`). */
   model?: string | LanguageModel
-  /** System instructions, or a function of the run context. */
-  instructions?: string | ((ctx: AgentRunContext) => string | Promise<string>)
+  /**
+   * System instructions, or a function of the run context. A string, or AI SDK system messages with
+   * `providerOptions`, e.g. a prompt-cache breakpoint after the tools and instructions:
+   * `{ role: 'system', content: '…', providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } }`.
+   */
+  instructions?:
+    | AgentInstructions
+    | ((ctx: AgentRunContext) => AgentInstructions | undefined | Promise<AgentInstructions | undefined>)
   /** Toolkits and tools (plus `@tool` methods and `static tools`). */
   tools?: ToolsInput
   /** REST permission classes checked for HTTP / MCP access (default `AGENTS.PERMISSION_CLASSES`). */
@@ -379,7 +415,7 @@ export class Agent {
   }
 
   /** System instructions for a run (override for dynamic instructions). */
-  async getInstructions(ctx: AgentRunContext): Promise<string | undefined> {
+  async getInstructions(ctx: AgentRunContext): Promise<AgentInstructions | undefined> {
     const i = this.instructions
     return typeof i === 'function' ? await i.call(this, ctx) : i
   }
@@ -535,11 +571,12 @@ export class Agent {
     let search: Prepared['search']
     if (searchOpts) {
       search = this.addToolSearch(set, tools, searchOpts)
-      instructions = instructions ? `${instructions}\n\n${TOOL_SEARCH_NOTE}` : TOOL_SEARCH_NOTE
+      instructions = appendInstructions(instructions, TOOL_SEARCH_NOTE)
     }
     return {
       ctx,
       model,
+      modelLabel: modelLabel(this.model ?? model),
       instructions,
       tools: set,
       ghuri: tryGetContext(),
@@ -547,6 +584,7 @@ export class Agent {
       usage,
       ...(search ? { search } : {}),
       ...(conversation ? { recorder: new MessageRecorder(conversation, newMessages, ctx.runId) } : {}),
+      stepUsage: [],
     }
   }
 
@@ -615,12 +653,24 @@ export class Agent {
             },
           }
         : {}),
-      ...(recorder
-        ? {
-            onStepEnd: (step: StepLike) =>
-              inContext(p.ghuri, () => recorder.addStep(step.response?.messages, step.finishReason)),
-          }
-        : {}),
+      onStepEnd: (step: StepLike) => {
+        p.stepUsage.push(this.stepUsageOf(p, step, p.stepUsage.length))
+        return recorder
+          ? inContext(p.ghuri, () => recorder.addStep(step.response?.messages, step.finishReason))
+          : undefined
+      },
+    }
+  }
+
+  /** Usage and cost of one model call (`AGENTS.PRICES`). */
+  protected stepUsageOf(p: Prepared, step: StepLike, index: number): StepUsage {
+    const usage = step.usage ?? sumUsage([])
+    return {
+      step: typeof step.stepNumber === 'number' ? step.stepNumber : index,
+      model: p.modelLabel,
+      usage,
+      finishReason: step.finishReason ?? '',
+      cost: stepCost(p.modelLabel, usage),
     }
   }
 
@@ -632,11 +682,17 @@ export class Agent {
       content: ReadonlyArray<any>
       usage: LanguageModelUsage
       finishReason: string
-      steps: number
+      steps: ReadonlyArray<StepLike>
     },
   ): Promise<AgentRunResult> {
+    // Priced in `onStepEnd` already (a price function runs once per model call).
+    const stepUsage =
+      p.stepUsage.length === r.steps.length
+        ? [...p.stepUsage]
+        : r.steps.map((s, i) => this.stepUsageOf(p, s, i))
+    const cost = totalCost(stepUsage)
     // Count the tokens first: they were spent even if saving or `afterRun` fails. Never throws.
-    await recordUsage(this, p.ctx.user, p.usage, r.usage)
+    await recordUsage(this, p.ctx.user, p.usage, r.usage, cost)
     const messages = [...p.ctx.newMessages, ...r.responseMessages]
     if (p.recorder) await p.recorder.finish(r.responseMessages)
     const result: AgentRunResult = {
@@ -645,7 +701,9 @@ export class Agent {
       toolCalls: toolCallsFrom(r.content),
       usage: r.usage,
       finishReason: r.finishReason,
-      steps: r.steps,
+      steps: r.steps.length,
+      stepUsage,
+      cost,
       conversationId: p.ctx.conversationId,
     }
     await this.afterRun?.(result, p.ctx)
@@ -658,6 +716,10 @@ export class Agent {
    * it and send `runFinished` with the error. Returns the error to throw.
    */
   protected async fail(p: Prepared, error: unknown): Promise<unknown> {
+    // The finished steps' tokens were spent (and billed) even though the run failed.
+    if (p.stepUsage.length) {
+      await recordUsage(this, p.ctx.user, p.usage, sumUsage(p.stepUsage), totalCost(p.stepUsage))
+    }
     await p.recorder?.settle()
     await this.recordRun(p, undefined, error)
     return error
@@ -665,10 +727,14 @@ export class Agent {
 
   /** Trace a finished run (`AGENTS.TRACE_RUNS`) and send `runFinished`. Never throws. */
   protected async recordRun(p: Prepared, result?: AgentRunResult, error?: unknown): Promise<void> {
+    const stepUsage = result?.stepUsage ?? [...p.stepUsage]
     await recordRun({
       agent: this,
       context: p.ctx,
-      model: modelLabel(this.model ?? p.model),
+      model: p.modelLabel,
+      stepUsage,
+      usage: result?.usage ?? sumUsage(stepUsage),
+      cost: result ? result.cost : totalCost(stepUsage),
       ...(result ? { result } : {}),
       ...(error !== undefined ? { error } : {}),
       durationMs: Date.now() - p.startedAt,
@@ -697,7 +763,7 @@ export class Agent {
       content: res.content,
       usage: res.usage,
       finishReason: res.finishReason,
-      steps: res.steps.length,
+      steps: res.steps as ReadonlyArray<StepLike>,
     })
   }
 
@@ -740,7 +806,7 @@ export class Agent {
       },
     } as any) as StreamTextResult<ToolSet, any, any>
     const done = (async () => {
-      let parts: [string, unknown, ReadonlyArray<any>, LanguageModelUsage, string, ReadonlyArray<unknown>]
+      let parts: [string, unknown, ReadonlyArray<any>, LanguageModelUsage, string, ReadonlyArray<StepLike>]
       try {
         parts = (await Promise.all([
           result.text,
@@ -768,7 +834,7 @@ export class Agent {
           content,
           usage,
           finishReason,
-          steps: steps.length,
+          steps: steps as ReadonlyArray<StepLike>,
         }),
       )
     })()

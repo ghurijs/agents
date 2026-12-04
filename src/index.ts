@@ -4,6 +4,7 @@
 export {
   Agent,
   type AgentInput,
+  type AgentInstructions,
   type AgentRunContext,
   type AgentRunResult,
   AgentStream,
@@ -96,6 +97,18 @@ export {
   protectedResourceMetadataUrl,
   requireScopes,
 } from './oauth'
+export {
+  callCost,
+  inputTokenKinds,
+  type ModelPrice,
+  type PriceFunction,
+  type PricesSetting,
+  priceOf,
+  type StepUsage,
+  stepCost,
+  type TokenRates,
+  totalCost,
+} from './pricing'
 export {
   getProviders,
   ghuriAIHeaders,

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Prompt-cache writes, per-step usage and cost (#15). `AgentRunResult.stepUsage` lists every model call
+  (`{ step, model, usage, finishReason, cost }`) and `result.cost` sums them. `AGENTS.PRICES` prices models in
+  dollars per million tokens (`input`, `output`, `cachedInput`, `cacheWrite`, and `above: { tokens, … }` for
+  long-context rates, applied per call), or is a function `(model, usage) => dollars`. New columns (migration
+  `0005_cache_cost`): `Run.cacheWriteTokens`, `Run.cost`, `Run.stepUsage`, `Usage.cacheWriteTokens`. `runFinished`
+  carries `stepUsage`, `usage` and `cost`; `usageRecorded` carries `cost` and `tokens.cacheWriteTokens`. A failed run
+  now counts (and reports) the tokens of the steps that finished before it failed. Exported: `callCost()`,
+  `stepCost()`, `priceOf()`, `totalCost()`, `inputTokenKinds()`. Evals price each model call on its own and report
+  `cacheWriteTokens`.
+- `instructions` may be AI SDK system messages (#18): `{ role: 'system', content, providerOptions }` (or an array,
+  or a function returning them), so a prompt-cache breakpoint can follow the tools and instructions
+  (`providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } }`). The `toolSearch` note joins the last
+  system message, before its breakpoint. `AgentInstructions` is exported.
 - Messages are saved step by step (#14): the input with the first step's messages, then each finished step (an
   assistant message and its tool results). A run that fails after a tool ran keeps the executed tool call in the
   history, so continuing the conversation does not repeat it; a run that fails before its first step saves nothing.

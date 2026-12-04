@@ -3,6 +3,7 @@ import {
   CharField,
   DateField,
   DateTimeField,
+  DecimalField,
   ForeignKey,
   getSwappableModel,
   JSONField,
@@ -157,6 +158,12 @@ export class Run extends Model({
   inputTokens: new PositiveIntegerField({ null: true, blank: true }),
   outputTokens: new PositiveIntegerField({ null: true, blank: true }),
   cachedInputTokens: new PositiveIntegerField({ null: true, blank: true }),
+  /** Input tokens written to the prompt cache. */
+  cacheWriteTokens: new PositiveIntegerField({ null: true, blank: true }),
+  /** US dollars at `AGENTS.PRICES` (null without a price for the model). */
+  cost: new DecimalField({ maxDigits: 16, decimalPlaces: 8, null: true, blank: true }),
+  /** Usage and cost of every model call: `[{ step, model, usage, finishReason, cost }]`. */
+  stepUsage: new JSONField({ default: emptyList, blank: true }),
   /** The AI SDK usage object as reported by the provider. */
   usage: new JSONField({ null: true, blank: true }),
   /** `[{ toolName, input, error? }]` (outputs are left out; they can be large). */
@@ -200,6 +207,8 @@ export class Usage extends Model({
   inputTokens: new PositiveBigIntegerField({ default: 0 }),
   outputTokens: new PositiveBigIntegerField({ default: 0 }),
   cachedInputTokens: new PositiveBigIntegerField({ default: 0 }),
+  /** Input tokens written to the prompt cache. */
+  cacheWriteTokens: new PositiveBigIntegerField({ default: 0 }),
   /** What limits are compared to: the runs' total tokens (input + output). */
   totalTokens: new PositiveBigIntegerField({ default: 0 }),
   runs: new PositiveIntegerField({ default: 0 }),
