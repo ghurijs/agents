@@ -85,9 +85,15 @@ export interface AgentTool {
   execute(input: any, ctx: ToolContext): unknown
 }
 
-/** A collection of tools (`ModelTools`, `ViewSetTools`, `RouterTools`, or your own). */
+/**
+ * A collection of tools (`ModelTools`, `ViewSetTools`, `RouterTools`, `McpClientTools`, or your own). A toolkit whose
+ * tools depend on the run or must be fetched (a remote server's) implements `loadTools(ctx)`, which agents await
+ * when a run starts.
+ */
 export abstract class Toolkit {
   abstract getTools(): AgentTool[]
+  /** The tools for one run (awaited by `Agent.loadTools()`); default: `getTools()`. */
+  loadTools?(ctx: any): Promise<AgentTool[]>
 }
 
 export function isToolkit(value: unknown): value is Toolkit {

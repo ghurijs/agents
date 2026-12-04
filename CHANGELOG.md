@@ -37,6 +37,21 @@
   enqueue (`null` included). `getConversation()` / `createConversation()` take `{ owner }`; exported:
   `ownerLookup()`, `conversationOwnerFields()`, `hasOwner()`, `unownedFilter()`, `InvalidConversationOwner`,
   `ConversationOwner`.
+- Tools from a remote MCP server (#12): `McpClientTools({ url, token | headers, prefix, include, exclude,
+  needsApproval, checkUrl, maxResponseBytes, timeoutMs, fetch })`, a Streamable HTTP client (`initialize`,
+  `Mcp-Session-Id`, paged `tools/list`, `tools/call`, JSON or SSE answers) that runs on Workers. `url`, `headers` and
+  `token` may be functions of the run, so tools are listed and called as the signed-in user. Tools are sorted by
+  name (a stable prompt prefix for caching); redirects are not followed, answers are capped (4 MiB), `checkUrl`
+  sees every request URL (without it nothing guards against internal addresses: set it for any URL that is not
+  fixed and trusted), an SSE answer is read up to the reply only, a forgotten session is started again once, and a
+  refused token fails the run with `McpClientError` (`status` 401; timeouts and read errors are `McpClientError`
+  too). `isError` results reach the model as tool errors. `needsApproval: 'writes'` trusts the server's
+  `readOnlyHint`; for servers you don't control use `{ '*': true, <read tool>: false }`. A remote tool whose name
+  collides with a declared tool, `find_tools` or another remote tool is skipped with a warning.
+- Async tool loading: toolkits may implement `loadTools(ctx)`, which `Agent.loadTools(ctx)` awaits (in parallel)
+  when a run starts. Such tools hold the run's session and credentials, so they exist only inside the run:
+  `McpClientTools.getTools()` (and `agent.getTools()` with one) throws, an `McpServer` refuses such a toolkit, and
+  `requireScopes()` keeps `loadTools`.
 - Confirmation pauses for write tools (#13). `needsApproval` (`true` or `(input, ctx) => boolean`) on `tool()` /
   `@tool` and `AgentTool`; `needsApproval` on `ModelTools` / `ViewSetTools` (`true`, `'writes'`, a list of actions or
   per action) and `RouterTools` (all, or per registration). A run that wants such a call stops before it
