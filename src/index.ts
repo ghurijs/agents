@@ -16,6 +16,27 @@ export {
   type ToolEntry,
   type ToolsInput,
 } from './agent'
+export {
+  type ApprovalClaim,
+  ApprovalConflict,
+  type ApprovalDecision,
+  claimApprovals,
+  closingMessage,
+  decisionMessage,
+  denialMessage,
+  finishClaims,
+  InvalidApproval,
+  ORPHAN_CLAIM_MS,
+  type PendingApproval,
+  pendingApprovals,
+  releaseClaims,
+  STALE_DECISION_MS,
+  SUPERSEDED_REASON,
+  staleDecisions,
+  UNKNOWN_OUTCOME,
+  type UnfinishedDecision,
+  unfinishedDecisions,
+} from './approvals'
 export { AgentsConfig } from './apps'
 export {
   AgentError,
@@ -30,6 +51,7 @@ export {
   type AgentClass,
   AgentRouter,
   type AgentRouterOptions,
+  ApprovalConflictError,
   agentAuthenticationClasses,
   ConversationDetailView,
   ConversationListView,
@@ -87,6 +109,9 @@ export {
   RUN_STATUSES,
   Run,
   type RunStatus,
+  TOOL_APPROVAL_STATES,
+  ToolApproval,
+  type ToolApprovalState,
   USAGE_PERIODS,
   USAGE_SCOPES,
   Usage,
@@ -180,12 +205,15 @@ export {
 } from './tools/tool'
 export {
   type AgentTool,
+  approvalFor,
   isAgentTool,
   isToolkit,
   type JSONSchema,
+  type NeedsApproval,
   type ToolAnnotations,
   type ToolContext,
   Toolkit,
+  type ToolkitApproval,
 } from './tools/types'
 export {
   type ActionToolSpec,

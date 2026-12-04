@@ -308,6 +308,34 @@ class Audited extends Agent {
 }
 ```
 
+### Confirming write tools
+
+Tools with `needsApproval` don't run until the user confirms the call. The run stops before it, with the call in
+`result.pendingApprovals`; `resume()` continues with the decisions:
+
+```ts
+@tool({ description: 'Refund an order', input: z.object({ orderId: z.number(), amount: z.number() }),
+        needsApproval: ({ amount }) => amount > 50 })            // or `true`
+async refund({ orderId, amount }, ctx) { … }
+
+tools = [new ModelTools(Order, { actions: ['list', 'update'], needsApproval: 'writes' })]   // or ['update'], { update: fn }
+
+const r = await agent.run('Refund order 12', { user })
+r.pendingApprovals   // [{ approvalId, toolCallId, toolName: 'refund', input: { orderId: 12, amount: 80 } }]
+const done = await agent.resume(r.conversationId, [{ approvalId: r.pendingApprovals[0].approvalId, approved: true }],
+                                { user })
+```
+
+Approved calls run (`onToolCall` included), denied ones reach the model as `execution-denied` with your `reason`.
+Every pending approval needs a decision; a new message instead denies them. Decisions are single use: they are
+recorded in `agents.ToolApproval` (unique `approvalId`) and saved before the call runs, so a second resume of the
+same approval, or one racing a new message, gets `ApprovalConflict` (409) and runs nothing. A confirmed call whose
+run died is closed once, with an "outcome unknown" result, after ten minutes. Over HTTP the chat
+answers `pendingApprovals` and takes `{ conversationId, approvals: [...] }` (or a `useChat` body after
+`addToolApprovalResponse()`); MCP `ask_<agent>` works the same way, but there the **MCP client** decides: a client
+set to always allow tools approves your write tools on its own. Keep tools that need a person's confirmation off
+MCP, or confirm them in your own UI.
+
 ## 7. Conversation memory
 
 With `AgentsConfig` installed, every run is stored as a `Conversation` (owner, agent name, title, metadata,
@@ -355,7 +383,7 @@ The conversation's `agent` column is the agent name: the `AgentRouter.register()
 
 | Route | |
 |---|---|
-| `POST <name>/chat` | body `{ message, conversationId? }` (or an AI SDK `useChat` body with `messages`). JSON `{ conversationId, text, toolCalls, usage, finishReason }`, or **SSE** in the AI SDK UI message stream format with `Accept: text/event-stream` or `?stream=1`. |
+| `POST <name>/chat` | body `{ message, conversationId? }` (or an AI SDK `useChat` body with `messages`), or `{ conversationId, approvals }` to decide pending approvals. JSON `{ conversationId, text, toolCalls, usage, finishReason, pendingApprovals }`, or **SSE** in the AI SDK UI message stream format with `Accept: text/event-stream` or `?stream=1`. |
 | `GET <name>/conversations/` | the user's conversations `{ count, results }` (`?limit=&offset=`). |
 | `GET <name>/conversations/<id>/` | one conversation with its messages (owner only); `?after=<message id>` returns only the messages saved since (a client that lost its stream catches up). |
 | `DELETE <name>/conversations/<id>/` | delete it (owner only). |

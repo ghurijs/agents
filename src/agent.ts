@@ -5,6 +5,7 @@ import {
   type RequestUser,
   tryGetContext,
 } from '@ghuri/core'
+import { atomic } from '@ghuri/orm'
 import type { APIRequest, PermissionClass } from '@ghuri/rest'
 import { NotAuthenticated, PermissionDenied } from '@ghuri/rest'
 import {
@@ -24,6 +25,22 @@ import {
   type ToolSet,
   type UIMessageChunk,
 } from 'ai'
+import {
+  type ApprovalClaim,
+  ApprovalConflict,
+  type ApprovalDecision,
+  claimApprovals,
+  closingMessage,
+  decisionMessage,
+  denialMessage,
+  finishClaims,
+  InvalidApproval,
+  type PendingApproval,
+  pendingApprovals,
+  releaseClaims,
+  SUPERSEDED_REASON,
+  staleDecisions,
+} from './approvals'
 import { AgentError, ToolInputError } from './errors'
 import {
   ConversationNotFound,
@@ -108,6 +125,12 @@ export interface RunOptions {
    * user.
    */
   owner?: ConversationOwner | null
+  /**
+   * Decisions on the conversation's pending approvals (`result.pendingApprovals`), sent instead of a new message:
+   * the approved calls run, the denied ones return `execution-denied` to the model, then the run continues. Every
+   * pending approval must be decided. `agent.resume(conversationId, approvals)` is the shortcut.
+   */
+  approvals?: ApprovalDecision[]
 }
 
 /** Per-run state passed to `instructions(ctx)` and the hooks. */
@@ -153,6 +176,11 @@ export interface AgentRunResult {
   stepUsage: StepUsage[]
   /** US dollars at `AGENTS.PRICES` (the sum of the steps); null without a price for the model. */
   cost: number | null
+  /**
+   * Tool calls waiting for the user's confirmation (`needsApproval`): the run stopped before them. Decide with
+   * `agent.resume(conversationId, [{ approvalId, approved }])`.
+   */
+  pendingApprovals: PendingApproval[]
   conversationId?: string
 }
 
@@ -179,6 +207,8 @@ interface Prepared {
   usage: UsageSubject[]
   /** Saves the run's messages step by step (with memory). */
   recorder?: MessageRecorder
+  /** `toolApproval` of the AI SDK call, for tools with `needsApproval`. */
+  toolApproval?: Record<string, (input: unknown, opts: { toolCallId: string }) => Promise<string>>
   /** Usage of the steps that finished so far. */
   stepUsage: StepUsage[]
 }
@@ -196,9 +226,26 @@ export class MessageRecorder {
 
   constructor(
     readonly conversation: Conversation,
-    readonly input: ModelMessage[],
+    private input: ModelMessage[],
     readonly runId?: string,
+    /** Tool calls this run decided (tool call id → approval id): their results are saved only if the claim allows. */
+    private readonly decided: Map<string, string> = new Map(),
   ) {}
+
+  /**
+   * Save some of the input now, before the model runs (approval decisions: they must be in the history before the
+   * calls they allow run). Throws when saving fails.
+   */
+  async saveFirst(messages: ModelMessage[]): Promise<void> {
+    if (!messages.length) return
+    await insertMessages(this.conversation, messages, { runId: this.runId })
+    this.input = this.input.filter((m) => !messages.includes(m))
+    try {
+      await this.conversation.save({ updateFields: ['updatedAt'] })
+    } catch (err) {
+      console.error("[ghuri.agents] could not update the conversation's updatedAt:", err)
+    }
+  }
 
   /** The run's response messages so far (the AI SDK's `responseMessages` in `prepareStep`). */
   update(response: ReadonlyArray<ModelMessage>): Promise<void> {
@@ -236,10 +283,46 @@ export class MessageRecorder {
     return this.chain
   }
 
+  /**
+   * Results of decided calls go through their claim (`claimed` → `done`): a call that another request closed meanwhile
+   * ("outcome unknown", its run looked dead) already has a result, so this one is not saved a second time.
+   */
+  private async withoutClosedResults(messages: ModelMessage[]): Promise<ModelMessage[]> {
+    if (!this.decided.size) return messages
+    const ids = new Set<string>()
+    for (const m of messages) {
+      if (m.role !== 'tool' || !Array.isArray(m.content)) continue
+      for (const p of m.content as any[]) {
+        const approvalId = p?.toolCallId ? this.decided.get(p.toolCallId) : undefined
+        if (approvalId && (p.type === 'tool-result' || p.type === 'tool-error')) ids.add(approvalId)
+      }
+    }
+    if (!ids.size) return messages
+    const won = await finishClaims([...ids])
+    const lostCalls = new Set<string>()
+    for (const [toolCallId, approvalId] of this.decided) {
+      if (!ids.has(approvalId)) continue
+      if (!won.has(approvalId)) lostCalls.add(toolCallId)
+      this.decided.delete(toolCallId)
+    }
+    if (!lostCalls.size) return messages
+    const out: ModelMessage[] = []
+    for (const m of messages) {
+      if (m.role !== 'tool' || !Array.isArray(m.content)) {
+        out.push(m)
+        continue
+      }
+      const content = (m.content as any[]).filter((p) => !lostCalls.has(p?.toolCallId))
+      if (content.length) out.push({ ...m, content } as ModelMessage)
+    }
+    return out
+  }
+
   private async write(force: boolean): Promise<void> {
     const fresh = this.response.slice(this.saved)
     if (!fresh.length && (this.inputSaved || !force)) return
-    await insertMessages(this.conversation, this.inputSaved ? fresh : [...this.input, ...fresh], {
+    const kept = await this.withoutClosedResults(fresh)
+    await insertMessages(this.conversation, this.inputSaved ? kept : [...this.input, ...kept], {
       runId: this.runId,
     })
     // Counted as saved before `updatedAt` is touched: a failure there must not insert them again.
@@ -498,6 +581,39 @@ export class Agent {
     }
   }
 
+  /** What a tool of this run gets as its context. */
+  protected toolContext(ctx: AgentRunContext, toolCallId?: string, signal?: AbortSignal): ToolContext {
+    return {
+      user: ctx.user,
+      agent: this,
+      conversationId: ctx.conversationId,
+      toolCallId,
+      signal: signal ?? ctx.signal,
+      request: ctx.request,
+    }
+  }
+
+  /**
+   * The AI SDK `toolApproval` of a run: `'user-approval'` for calls of tools whose `needsApproval` says so. Undefined
+   * when no tool needs approval.
+   */
+  buildToolApproval(ctx: AgentRunContext, tools: AgentTool[]): Prepared['toolApproval'] {
+    const ghuri = tryGetContext()
+    const config: NonNullable<Prepared['toolApproval']> = {}
+    for (const t of tools) {
+      const needs = t.needsApproval
+      if (!needs) continue
+      config[t.name] = async (input, opts) => {
+        const ask =
+          needs === true ||
+          (typeof needs === 'function' &&
+            (await inContext(ghuri, () => needs(input, this.toolContext(ctx, opts?.toolCallId)))))
+        return ask ? 'user-approval' : 'not-applicable'
+      }
+    }
+    return Object.keys(config).length ? config : undefined
+  }
+
   /** AI SDK tool set for a run: validation, `onToolCall`, context and error normalization included. */
   buildToolSet(ctx: AgentRunContext, tools: AgentTool[] = this.getTools()): ToolSet {
     const ghuri = tryGetContext()
@@ -533,14 +649,7 @@ export class Agent {
         }),
         execute: (input: unknown, opts: { toolCallId: string; abortSignal?: AbortSignal }) =>
           inContext(ghuri, async () => {
-            const toolCtx: ToolContext = {
-              user: ctx.user,
-              agent: this,
-              conversationId: ctx.conversationId,
-              toolCallId: opts.toolCallId,
-              signal: opts.abortSignal ?? ctx.signal,
-              request: ctx.request,
-            }
+            const toolCtx = this.toolContext(ctx, opts.toolCallId, opts.abortSignal)
             try {
               const problems = input && typeof input === 'object' ? invalidInput.get(input) : undefined
               if (problems) {
@@ -583,8 +692,53 @@ export class Agent {
         owner,
       })
     }
-    const newMessages: ModelMessage[] =
+    let newMessages: ModelMessage[] =
       typeof input === 'string' ? [{ role: 'user', content: input }] : [...input]
+    const pending = history.length ? pendingApprovals(history) : []
+    // Decisions to claim (single use) and tool messages to save before anything runs.
+    let claims: ApprovalClaim[] = []
+    const first: ModelMessage[] = []
+    if (opts.approvals) {
+      if (!conversation || !opts.conversationId) {
+        throw new InvalidApproval('Approvals need the conversationId of the run that asked for them.')
+      }
+      if (newMessages.length) {
+        throw new InvalidApproval('Send approval decisions on their own, without a new message.')
+      }
+      const decision = decisionMessage(pending, opts.approvals)
+      newMessages = [decision]
+      first.push(decision)
+      claims = opts.approvals.map((d) => {
+        const p = pending.find((x) => x.approvalId === d.approvalId)!
+        return { ...d, toolCallId: p.toolCallId, toolName: p.toolName }
+      })
+    } else if (pending.length) {
+      if (!newMessages.length) {
+        throw new InvalidApproval('This conversation is waiting for approval decisions.', {
+          pending: pending.map((p) => p.approvalId),
+        })
+      }
+      // The user moved on: deny what was waiting, so every tool call keeps a result.
+      const denial = denialMessage(pending)
+      newMessages = [denial, ...newMessages]
+      first.push(denial)
+      // Saved with their `execution-denied` results: done at once.
+      claims = pending.map((p) => ({
+        ...p,
+        approved: false,
+        reason: SUPERSEDED_REASON,
+        state: 'done' as const,
+      }))
+    }
+    if (conversation && history.length) {
+      // A confirmed call without a result: still running (refused), or its run died (closed as unknown).
+      const stale = await staleDecisions(history)
+      if (stale.length) {
+        const closing = closingMessage(stale)
+        newMessages = [closing, ...newMessages]
+        first.unshift(closing)
+      }
+    }
     const ctx: AgentRunContext = {
       agent: this,
       agentName,
@@ -604,11 +758,34 @@ export class Agent {
     let instructions = await this.getInstructions(ctx)
     const tools = this.getTools()
     const set = this.buildToolSet(ctx, tools)
+    const toolApproval = this.buildToolApproval(ctx, tools)
     const searchOpts = toolSearchOptions(this.toolSearch)
     let search: Prepared['search']
     if (searchOpts) {
       search = this.addToolSearch(set, tools, searchOpts)
       instructions = appendInstructions(instructions, TOOL_SEARCH_NOTE)
+    }
+    const recorder = conversation
+      ? new MessageRecorder(
+          conversation,
+          newMessages,
+          ctx.runId,
+          // The decided calls this run executes (or denies): their results need the claim (`finishClaims()`).
+          new Map(claims.filter((c) => c.state !== 'done').map((c) => [c.toolCallId, c.approvalId])),
+        )
+      : undefined
+    if (conversation && recorder && (claims.length || first.length)) {
+      // Claim the decisions (a second claimant gets ApprovalConflict) and save them before any call runs, in one
+      // transaction; without transactions (D1) the claims are released when saving fails.
+      try {
+        await atomic(async () => {
+          await claimApprovals(conversation, claims, ctx.runId)
+          await recorder.saveFirst(first)
+        })
+      } catch (err) {
+        if (!(err instanceof ApprovalConflict)) await releaseClaims(claims, ctx.runId)
+        throw err
+      }
     }
     return {
       ctx,
@@ -620,7 +797,8 @@ export class Agent {
       startedAt: Date.now(),
       usage,
       ...(search ? { search } : {}),
-      ...(conversation ? { recorder: new MessageRecorder(conversation, newMessages, ctx.runId) } : {}),
+      ...(recorder ? { recorder } : {}),
+      ...(toolApproval ? { toolApproval } : {}),
       stepUsage: [],
     }
   }
@@ -668,6 +846,7 @@ export class Agent {
       ...(p.instructions ? { instructions: p.instructions } : {}),
       messages: p.ctx.messages,
       tools: p.tools,
+      ...(p.toolApproval ? { toolApproval: p.toolApproval } : {}),
       stopWhen: stepCountIs(this.maxSteps ?? agentsSettings().MAX_STEPS ?? DEFAULT_MAX_STEPS),
       ...(this.temperature !== undefined ? { temperature: this.temperature } : {}),
       ...(this.maxOutputTokens !== undefined ? { maxOutputTokens: this.maxOutputTokens } : {}),
@@ -741,6 +920,7 @@ export class Agent {
       steps: r.steps.length,
       stepUsage,
       cost,
+      pendingApprovals: pendingApprovals(messages),
       conversationId: p.ctx.conversationId,
     }
     await this.afterRun?.(result, p.ctx)
@@ -802,6 +982,19 @@ export class Agent {
       finishReason: res.finishReason,
       steps: res.steps as ReadonlyArray<StepLike>,
     })
+  }
+
+  /**
+   * Continue a conversation that stopped for approvals (`result.pendingApprovals`) with the user's decisions: approved
+   * calls run, denied ones are reported to the model, and the run goes on. Every pending approval must be decided
+   * (`InvalidApproval` otherwise). For a stream: `agent.stream([], { conversationId, approvals })`.
+   */
+  async resume(
+    conversationId: string,
+    approvals: ApprovalDecision[],
+    opts: Omit<RunOptions, 'conversationId' | 'approvals'> = {},
+  ): Promise<AgentRunResult> {
+    return this.run([], { ...opts, conversationId, approvals })
   }
 
   /**

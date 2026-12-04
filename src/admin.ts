@@ -2,7 +2,7 @@
 //   import '@ghuri/agents/admin'
 import { ModelAdmin, site } from '@ghuri/admin'
 import type { Context } from 'hono'
-import { Run, Usage } from './models'
+import { Run, ToolApproval, Usage } from './models'
 
 /**
  * Token usage per subject and window (read-only). Deleting a row resets that subject's count for the window.
@@ -75,5 +75,28 @@ export class RunAdmin extends ModelAdmin<Run> {
   }
 }
 
+/** Tool approval decisions (`needsApproval`), read-only: who confirmed or denied which call, and when. */
+export class ToolApprovalAdmin extends ModelAdmin<ToolApproval> {
+  override listDisplay = ['toolName', 'approved', 'approvalId', 'conversation', 'decidedAt']
+  override listFilter = ['approved', 'toolName']
+  override searchFields = ['toolName', 'approvalId', 'toolCallId']
+  override dateHierarchy = 'decidedAt'
+  override readonlyFields = [
+    'conversation',
+    'approvalId',
+    'toolCallId',
+    'toolName',
+    'approved',
+    'reason',
+    'runId',
+    'decidedAt',
+  ]
+
+  override async hasAddPermission(_c: Context): Promise<boolean> {
+    return false
+  }
+}
+
 site.register(Usage, UsageAdmin)
+site.register(ToolApproval, ToolApprovalAdmin)
 site.register(Run, RunAdmin)

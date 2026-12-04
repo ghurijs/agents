@@ -37,6 +37,29 @@
   enqueue (`null` included). `getConversation()` / `createConversation()` take `{ owner }`; exported:
   `ownerLookup()`, `conversationOwnerFields()`, `hasOwner()`, `unownedFilter()`, `InvalidConversationOwner`,
   `ConversationOwner`.
+- Confirmation pauses for write tools (#13). `needsApproval` (`true` or `(input, ctx) => boolean`) on `tool()` /
+  `@tool` and `AgentTool`; `needsApproval` on `ModelTools` / `ViewSetTools` (`true`, `'writes'`, a list of actions or
+  per action) and `RouterTools` (all, or per registration). A run that wants such a call stops before it
+  (AI SDK `toolApproval`) with `result.pendingApprovals` (`{ approvalId, toolCallId, toolName, input }`), saved in
+  the conversation. `agent.resume(conversationId, [{ approvalId, approved, reason? }])` (or `run()` / `stream()`
+  with `approvals`) runs the approved calls, reports denials to the model as `execution-denied`, and continues;
+  every pending approval must be decided, else `InvalidApproval` (400). A new message instead of decisions denies
+  what was pending, so the history stays valid. The chat endpoint answers `pendingApprovals` and takes
+  `{ conversationId, approvals }` or an AI SDK `useChat` body after `addToolApprovalResponse()`; MCP
+  `ask_<agent>` returns `pendingApprovals` and takes `approvals` (its `message` is no longer `required` in the
+  schema). Background jobs that stopped for approvals are not run again. Decisions are single use: a run claims
+  them first (one insert into the new `agents.ToolApproval` table, unique `approvalId`, migration
+  `0007_tool_approval`; also a record of who decided what) and saves the decision before any call runs, in one
+  transaction (on D1, without transactions, the claim is released when saving fails, and a claim whose decision was
+  never saved expires after `ORPHAN_CLAIM_MS`, judged against the conversation read again at claim time, and
+  rechecked after the claim: a stalled request never takes over a claim whose decision was saved). A second resume of the same approval, or an approval racing a new
+  message, gets `ApprovalConflict` (409) and runs nothing. While a confirmed call has no result, other turns of the
+  conversation get `ApprovalConflict`; after `STALE_DECISION_MS` (10 minutes) the call is closed with an "outcome
+  unknown" result. `ToolApproval.state` (`claimed` → `done` | `closed`, by conditional updates) makes that result
+  unique: one request closes the call, and a real result arriving after it is not saved. Over MCP the MCP client
+  decides the approvals (a client set to always allow approves write tools itself). Exported: `pendingApprovals()`,
+  `claimApprovals()`, `InvalidApproval`, `ApprovalConflict`, `ToolApproval`, `ApprovalDecision`, `PendingApproval`,
+  `NeedsApproval`, `ToolkitApproval`; `@ghuri/agents/admin` registers a read-only `ToolApproval` admin.
 - Messages are saved step by step (#14): the input with the first step's messages, then each finished step (an
   assistant message and its tool results). A run that fails after a tool ran keeps the executed tool call in the
   history, so continuing the conversation does not repeat it; a run that fails before its first step saves nothing.

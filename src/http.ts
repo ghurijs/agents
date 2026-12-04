@@ -15,6 +15,7 @@ import {
 } from '@ghuri/rest'
 import { APICallError } from 'ai'
 import type { Agent, AgentInput } from './agent'
+import { ApprovalConflict, type ApprovalDecision, InvalidApproval } from './approvals'
 import { ModelResolutionError, UsageLimitExceeded } from './errors'
 import { McpServer, type McpServerOptions } from './mcp'
 import {
@@ -43,6 +44,13 @@ export class ModelUnavailable extends APIException {
   static override statusCode = 503
   static override defaultDetail = "The agent's language model is not available."
   static override defaultCode = 'model_unavailable'
+}
+
+/** 409: approvals already decided by another request, or a confirmed tool call still running. */
+export class ApprovalConflictError extends APIException {
+  static override statusCode = 409
+  static override defaultDetail = 'These approvals were already decided.'
+  static override defaultCode = 'approval_conflict'
 }
 
 /** HTTP status and headers of a failed model call (AI SDK `APICallError`, also inside a `RetryError`). */
@@ -175,24 +183,84 @@ function lastUserText(messages: unknown): string | undefined {
   return undefined
 }
 
+/** Decisions in a request body: `approvals: [{ approvalId, approved, reason? }]`. */
+function bodyApprovals(value: unknown): ApprovalDecision[] | undefined {
+  if (value === undefined || value === null) return undefined
+  const ok =
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every(
+      (d) =>
+        d &&
+        typeof d === 'object' &&
+        typeof d.approvalId === 'string' &&
+        typeof d.approved === 'boolean' &&
+        (d.reason === undefined || typeof d.reason === 'string'),
+    )
+  if (!ok) {
+    throw new RestValidationError({
+      approvals: ['A list of { approvalId, approved, reason? } decisions.'],
+    })
+  }
+  return (value as ApprovalDecision[]).map((d) => ({
+    approvalId: d.approvalId,
+    approved: d.approved,
+    ...(d.reason ? { reason: d.reason } : {}),
+  }))
+}
+
 /**
- * `POST <name>/chat` — `{ message, conversationId? }` (or an AI SDK `useChat` body with `messages`). Streams the
+ * Decisions in an AI SDK `useChat` body: the last message is the assistant's, with tool parts the user answered
+ * (`addToolApprovalResponse()`, state `approval-responded`).
+ */
+function uiApprovals(messages: unknown): ApprovalDecision[] | undefined {
+  if (!Array.isArray(messages)) return undefined
+  const last = messages[messages.length - 1]
+  if (last?.role !== 'assistant' || !Array.isArray(last.parts)) return undefined
+  const decisions = last.parts
+    .filter((p: any) => p?.state === 'approval-responded' && p.approval && typeof p.approval.id === 'string')
+    .map((p: any) => ({
+      approvalId: p.approval.id,
+      approved: p.approval.approved === true,
+      ...(typeof p.approval.reason === 'string' && p.approval.reason ? { reason: p.approval.reason } : {}),
+    }))
+  return decisions.length ? decisions : undefined
+}
+
+/**
+ * `POST <name>/chat` — `{ message, conversationId? }` (or an AI SDK `useChat` body with `messages`). A run that
+ * stops for approvals (`needsApproval`) answers with `pendingApprovals`; send the decisions as
+ * `{ conversationId, approvals: [{ approvalId, approved, reason? }] }` (or from `useChat` with
+ * `addToolApprovalResponse()`), without a message. Streams the
  * AI SDK UI message stream as SSE when `Accept: text/event-stream` or `?stream=1`, otherwise answers JSON
  * `{ conversationId, text, toolCalls, usage, finishReason }`.
  */
 export class AgentChatView extends AgentBaseView {
   async post(request: APIRequest): Promise<Response | APIResponse> {
     const body = (request.data ?? {}) as Record<string, any>
-    const message = typeof body.message === 'string' ? body.message : lastUserText(body.messages)
-    if (typeof message !== 'string' || !message.trim())
+    const approvals = bodyApprovals(body.approvals) ?? uiApprovals(body.messages)
+    const message = approvals
+      ? undefined
+      : typeof body.message === 'string'
+        ? body.message
+        : lastUserText(body.messages)
+    if (!approvals && (typeof message !== 'string' || !message.trim()))
       throw new RestValidationError({ message: ['This field is required.'] })
     const conversationId = body.conversationId ?? null
     if (conversationId !== null && typeof conversationId !== 'string')
       throw new RestValidationError({ conversationId: ['Must be a string.'] })
-    const input: AgentInput = message
+    if (approvals && !conversationId)
+      throw new RestValidationError({ conversationId: ['Required with approvals.'] })
+    const input: AgentInput = approvals ? [] : (message as string)
     // Resolve (and check) the owner here, so an anonymous caller without one is refused like on the other views.
     const owner = await this.requestOwner(request)
-    const opts = { user: request.user, conversationId, request, owner: owner ?? null }
+    const opts = {
+      user: request.user,
+      conversationId,
+      request,
+      owner: owner ?? null,
+      ...(approvals ? { approvals } : {}),
+    }
     try {
       if (wantsStream(request)) {
         const stream = await this.agent.stream(input, opts)
@@ -205,9 +273,14 @@ export class AgentChatView extends AgentBaseView {
         toolCalls: r.toolCalls,
         usage: r.usage,
         finishReason: r.finishReason,
+        pendingApprovals: r.pendingApprovals,
       })
     } catch (err) {
       if (err instanceof ConversationNotFound) throw new NotFound(err.message)
+      if (err instanceof ApprovalConflict) throw new ApprovalConflictError(err.message)
+      if (err instanceof InvalidApproval) {
+        throw new RestValidationError({ approvals: [err.message] })
+      }
       if (err instanceof ModelResolutionError)
         throw new ModelUnavailable(tryGetContext()?.settings.DEBUG ? err.message : undefined)
       throw modelCallError(err)

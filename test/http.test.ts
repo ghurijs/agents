@@ -307,7 +307,8 @@ for (const using of backends) {
       expect(retrieve.annotations.readOnlyHint).toBe(true)
       const ask = tools.find((t: any) => t.name === 'ask_support')
       expect(ask.description).toBe('Answers questions about your orders.')
-      expect(ask.inputSchema.required).toEqual(['message'])
+      expect(ask.inputSchema.required).toBeUndefined() // 'message', or 'approvals' with 'conversationId'
+      expect(Object.keys(ask.inputSchema.properties)).toEqual(['message', 'conversationId', 'approvals'])
     })
 
     it('tools/call runs as the token user with structured content; failures are isError results', async () => {

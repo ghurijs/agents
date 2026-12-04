@@ -17,6 +17,34 @@ export interface ToolContext {
   request?: APIRequest
 }
 
+/**
+ * Whether a call must be confirmed by the user before the tool runs: `true`, or a function of the call's arguments
+ * (`(input, ctx) => input.amount > 100`). The run stops with the call in `result.pendingApprovals`;
+ * `agent.resume(conversationId, decisions)` runs (or denies) it.
+ */
+export type NeedsApproval = boolean | ((input: any, ctx: ToolContext) => boolean | Promise<boolean>)
+
+/**
+ * `needsApproval` of a toolkit (`ModelTools`, `ViewSetTools`, `RouterTools`): for every tool (`true`), for every tool
+ * that is not read-only (`'writes'`), for some actions (`['create', 'delete']`), or per action
+ * (`{ delete: true, update: (input) => 'price' in input, '*': false }`).
+ */
+export type ToolkitApproval = boolean | 'writes' | string[] | Record<string, NeedsApproval>
+
+/** The `needsApproval` of one toolkit action (`'*'` is the fallback of a per-action map). */
+export function approvalFor(
+  option: ToolkitApproval | undefined,
+  names: string[],
+  readOnly: boolean,
+): NeedsApproval | undefined {
+  if (option === undefined || option === false) return undefined
+  if (option === true) return true
+  if (option === 'writes') return readOnly ? undefined : true
+  if (Array.isArray(option)) return names.some((n) => option.includes(n)) ? true : undefined
+  for (const n of names) if (Object.hasOwn(option, n)) return option[n] || undefined
+  return Object.hasOwn(option, '*') ? option['*'] || undefined : undefined
+}
+
 /** MCP tool annotations (hints for clients; also useful for UIs). */
 export interface ToolAnnotations {
   title?: string
@@ -49,6 +77,8 @@ export interface AgentTool {
    * realistic examples help smaller models fill in arguments correctly.
    */
   examples?: Array<Record<string, unknown>>
+  /** Confirm calls with the user before running them (agents only; MCP clients confirm on their own). */
+  needsApproval?: NeedsApproval
   /** Validate / coerce raw arguments; throws `ToolInputError`. Defaults to accepting any object. */
   parse?(input: unknown): unknown
   /** Run the tool. Throw `ToolError` for failures the model should see. */

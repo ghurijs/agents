@@ -1,7 +1,7 @@
 import { ImproperlyConfigured } from '@ghuri/core'
 import type { z } from 'zod'
 import { makeParser, sanitizeToolName, toJSONSchema } from './schema'
-import type { AgentTool, JSONSchema, ToolAnnotations, ToolContext } from './types'
+import type { AgentTool, JSONSchema, NeedsApproval, ToolAnnotations, ToolContext } from './types'
 
 /** Marker on methods decorated with `@tool`. */
 export const TOOL: unique symbol = Symbol.for('ghuri.agents.tool') as any
@@ -24,6 +24,8 @@ export interface ToolOptions<S = z.ZodType | JSONSchema | undefined> {
   scopes?: string[]
   /** Example arguments shown to models after the description (at most three are shown). */
   examples?: Array<Record<string, unknown>>
+  /** Ask the user to confirm each call before it runs: `true` or `(input, ctx) => boolean` (see `NeedsApproval`). */
+  needsApproval?: NeedsApproval
   /** Standalone tools: the implementation (methods decorated with `@tool` don't need it). */
   execute?: (input: InputOf<S>, ctx: ToolContext) => unknown
 }
@@ -118,6 +120,7 @@ export function defineTool(
     ...(opts.annotations ? { annotations: opts.annotations } : {}),
     ...(opts.scopes?.length ? { scopes: [...opts.scopes] } : {}),
     ...(opts.examples?.length ? { examples: [...opts.examples] } : {}),
+    ...(opts.needsApproval ? { needsApproval: opts.needsApproval } : {}),
     parse: makeParser(opts.input),
     execute,
   }
