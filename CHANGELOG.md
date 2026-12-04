@@ -37,6 +37,18 @@
   enqueue (`null` included). `getConversation()` / `createConversation()` take `{ owner }`; exported:
   `ownerLookup()`, `conversationOwnerFields()`, `hasOwner()`, `unownedFilter()`, `InvalidConversationOwner`,
   `ConversationOwner`.
+- Confirmation pauses for write tools (#13). `needsApproval` (`true` or `(input, ctx) => boolean`) on `tool()` /
+  `@tool` and `AgentTool`; `needsApproval` on `ModelTools` / `ViewSetTools` (`true`, `'writes'`, a list of actions or
+  per action) and `RouterTools` (all, or per registration). A run that wants such a call stops before it
+  (AI SDK `toolApproval`) with `result.pendingApprovals` (`{ approvalId, toolCallId, toolName, input }`), saved in
+  the conversation. `agent.resume(conversationId, [{ approvalId, approved, reason? }])` (or `run()` / `stream()`
+  with `approvals`) runs the approved calls, reports denials to the model as `execution-denied`, and continues;
+  every pending approval must be decided, else `InvalidApproval` (400). A new message instead of decisions denies
+  what was pending, so the history stays valid. The chat endpoint answers `pendingApprovals` and takes
+  `{ conversationId, approvals }` or an AI SDK `useChat` body after `addToolApprovalResponse()`; MCP
+  `ask_<agent>` returns `pendingApprovals` and takes `approvals` (its `message` is no longer `required` in the
+  schema). Background jobs that stopped for approvals are not run again. Exported: `pendingApprovals()`,
+  `InvalidApproval`, `ApprovalDecision`, `PendingApproval`, `NeedsApproval`, `ToolkitApproval`.
 - Messages are saved step by step (#14): the input with the first step's messages, then each finished step (an
   assistant message and its tool results). A run that fails after a tool ran keeps the executed tool call in the
   history, so continuing the conversation does not repeat it; a run that fails before its first step saves nothing.

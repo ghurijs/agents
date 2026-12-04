@@ -20,6 +20,7 @@ import {
   type PermissionClass,
 } from '@ghuri/rest'
 import { Agent, type ToolsInput } from './agent'
+import type { ApprovalDecision } from './approvals'
 import { ToolError } from './errors'
 import {
   bearerChallenge,
@@ -603,27 +604,65 @@ export function agentTool(name: string, source: AgentSource): AgentTool {
           type: 'string',
           description: 'Continue a previous conversation (the conversationId returned by an earlier call).',
         },
+        approvals: {
+          type: 'array',
+          description:
+            "Instead of a message: the user's decisions on the pendingApprovals of the previous call (same conversationId).",
+          items: {
+            type: 'object',
+            properties: {
+              approvalId: { type: 'string' },
+              approved: { type: 'boolean' },
+              reason: { type: 'string', description: 'Why it was denied (shown to the agent).' },
+            },
+            required: ['approvalId', 'approved'],
+          },
+        },
       },
-      required: ['message'],
     },
     annotations: { title: `Ask ${name}`, readOnlyHint: false, openWorldHint: false },
     parse(input: unknown) {
-      if (!isPlainObject(input) || typeof input.message !== 'string' || !input.message.trim())
+      if (!isPlainObject(input)) throw new ToolError("'message' is required.", { status: 400 })
+      const approvals = input.approvals
+      if (approvals !== undefined) {
+        const ok =
+          Array.isArray(approvals) &&
+          approvals.length > 0 &&
+          approvals.every(
+            (d) => isPlainObject(d) && typeof d.approvalId === 'string' && typeof d.approved === 'boolean',
+          )
+        if (!ok)
+          throw new ToolError("'approvals' must be a list of { approvalId, approved, reason? }.", {
+            status: 400,
+          })
+        if (typeof input.conversationId !== 'string')
+          throw new ToolError("'conversationId' is required with 'approvals'.", { status: 400 })
+      } else if (typeof input.message !== 'string' || !input.message.trim()) {
         throw new ToolError("'message' is required.", { status: 400 })
+      }
       if (input.conversationId !== undefined && typeof input.conversationId !== 'string')
         throw new ToolError("'conversationId' must be a string.", { status: 400 })
       return input
     },
-    async execute(input: { message: string; conversationId?: string }, ctx: ToolContext) {
+    async execute(
+      input: { message?: string; conversationId?: string; approvals?: ApprovalDecision[] },
+      ctx: ToolContext,
+    ) {
       const agent = factory()
       await agent.checkPermissions(ctx.user, ctx.request)
-      const r = await agent.run(input.message, {
+      const r = await agent.run(input.approvals ? [] : (input.message as string), {
         user: ctx.user,
         conversationId: input.conversationId ?? null,
         request: ctx.request,
         signal: ctx.signal,
+        ...(input.approvals ? { approvals: input.approvals } : {}),
       })
-      return { text: r.text, ...(r.conversationId ? { conversationId: r.conversationId } : {}) }
+      return {
+        text: r.text,
+        ...(r.conversationId ? { conversationId: r.conversationId } : {}),
+        // The agent stopped before these calls: ask the user, then call again with `approvals`.
+        ...(r.pendingApprovals.length ? { pendingApprovals: r.pendingApprovals } : {}),
+      }
     },
   }
 }

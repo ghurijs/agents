@@ -16,6 +16,15 @@ export {
   type ToolEntry,
   type ToolsInput,
 } from './agent'
+export {
+  type ApprovalDecision,
+  decisionMessage,
+  denialMessage,
+  InvalidApproval,
+  type PendingApproval,
+  pendingApprovals,
+  SUPERSEDED_REASON,
+} from './approvals'
 export { AgentsConfig } from './apps'
 export {
   AgentError,
@@ -180,12 +189,15 @@ export {
 } from './tools/tool'
 export {
   type AgentTool,
+  approvalFor,
   isAgentTool,
   isToolkit,
   type JSONSchema,
+  type NeedsApproval,
   type ToolAnnotations,
   type ToolContext,
   Toolkit,
+  type ToolkitApproval,
 } from './tools/types'
 export {
   type ActionToolSpec,

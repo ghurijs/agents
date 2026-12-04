@@ -131,8 +131,11 @@ export async function runJob(
     if (own) {
       const content = own.parts()
       const parts: any[] = Array.isArray(content) ? content : []
-      if (own.role === 'assistant' && !parts.some((p) => p?.type === 'tool-call')) {
-        return { conversationId, text: textOf(content), finishReason: 'stop' }
+      const toolCalls = parts.some((p) => p?.type === 'tool-call')
+      // Answered, or stopped for approvals (decided later with `resume()`): nothing to run again.
+      const paused = parts.some((p) => p?.type === 'tool-approval-request')
+      if (own.role === 'assistant' && (!toolCalls || paused)) {
+        return { conversationId, text: textOf(content), finishReason: paused ? 'tool-calls' : 'stop' }
       }
       if ((await lastMessageId(conversationId)) !== Number(own.pk)) {
         console.warn(

@@ -10,6 +10,7 @@ import {
 } from '@ghuri/rest'
 import { sanitizeToolName } from './schema'
 import type { ResultFields } from './shaping'
+import type { ToolkitApproval } from './types'
 import { type ActionToolSpec, type ToolScopes, ViewSetTools } from './viewset'
 
 export type ModelToolAction = 'list' | 'retrieve' | 'create' | 'update' | 'delete'
@@ -61,6 +62,11 @@ export interface ModelToolsOptions {
   compact?: boolean
   /** Example arguments per action (`{ create: [{ title: 'Blue shirt' }] }`), shown to models. */
   examples?: Partial<Record<ModelToolAction, Array<Record<string, unknown>>>>
+  /**
+   * Confirm calls with the user before they run: `true`, `'writes'` (create, update, delete), `['delete']`, or per
+   * action (`{ delete: true, update: (input) => 'total' in input }`). See `NeedsApproval`.
+   */
+  needsApproval?: ToolkitApproval
 }
 
 function defaultSerializer(model: any): any {
@@ -156,6 +162,7 @@ export class ModelTools extends ViewSetTools {
       resultFields: opts.resultFields,
       compact: opts.compact,
       examples: opts.examples as Record<string, Array<Record<string, unknown>>> | undefined,
+      ...(opts.needsApproval !== undefined ? { needsApproval: opts.needsApproval } : {}),
     })
     this.modelClass = model
     this.modelOptions = opts

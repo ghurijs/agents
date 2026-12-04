@@ -1,6 +1,6 @@
 import type { BaseRouter, RouterRegistration } from '@ghuri/rest'
 import type { ResultFields } from './shaping'
-import { type AgentTool, Toolkit } from './types'
+import { type AgentTool, Toolkit, type ToolkitApproval } from './types'
 import { ViewSetTools } from './viewset'
 
 export interface RouterToolsOptions {
@@ -14,6 +14,11 @@ export interface RouterToolsOptions {
   readOnly?: boolean
   /** Fields to return per registration (by prefix or basename), as `ViewSetTools`' `resultFields`. */
   resultFields?: Record<string, ResultFields>
+  /**
+   * Confirm calls with the user before they run: for every registration (`'writes'`, `true`), or per registration by
+   * prefix or basename (`{ orders: ['destroy'] }`), as `ViewSetTools`' `needsApproval`.
+   */
+  needsApproval?: boolean | 'writes' | Record<string, ToolkitApproval>
   /** Leave empty values out of every result (default false). */
   compact?: boolean
 }
@@ -21,6 +26,17 @@ export interface RouterToolsOptions {
 function matches(entry: RouterRegistration, spec: string[] | ((e: RouterRegistration) => boolean)): boolean {
   if (typeof spec === 'function') return spec(entry)
   return spec.includes(entry.prefix) || spec.includes(entry.basename)
+}
+
+/** The `needsApproval` of one registration: for all of them, or by prefix / basename (`'*'`: the others). */
+function registrationApproval(
+  option: RouterToolsOptions['needsApproval'],
+  prefix: string,
+  basename: string,
+): ToolkitApproval | undefined {
+  if (option === undefined || typeof option === 'boolean' || option === 'writes') return option
+  for (const key of [prefix, basename, '*']) if (Object.hasOwn(option, key)) return option[key]
+  return undefined
 }
 
 /**
@@ -51,10 +67,12 @@ export class RouterTools extends Toolkit {
       }
       if (actions && !actions.length) continue
       const resultFields = this.opts.resultFields?.[entry.prefix] ?? this.opts.resultFields?.[entry.basename]
+      const needsApproval = registrationApproval(this.opts.needsApproval, entry.prefix, entry.basename)
       out.push(
         new ViewSetTools(entry, {
           ...(actions ? { actions } : {}),
           ...(resultFields ? { resultFields } : {}),
+          ...(needsApproval !== undefined ? { needsApproval } : {}),
           ...(this.opts.compact ? { compact: true } : {}),
         }),
       )

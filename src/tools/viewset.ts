@@ -3,7 +3,15 @@ import { RouterRegistration, SimpleRouter } from '@ghuri/rest'
 import { ToolError } from '../errors'
 import { cleanInputSchema, parametersToProperties, sanitizeToolName, snakeCase } from './schema'
 import { type ResultFields, resultFieldsFor, shapeResult } from './shaping'
-import { type AgentTool, type JSONSchema, type ToolAnnotations, type ToolContext, Toolkit } from './types'
+import {
+  type AgentTool,
+  approvalFor,
+  type JSONSchema,
+  type ToolAnnotations,
+  type ToolContext,
+  Toolkit,
+  type ToolkitApproval,
+} from './types'
 
 /** Friendly aliases accepted in `actions` lists. */
 const ACTION_ALIASES: Record<string, string> = {
@@ -39,6 +47,11 @@ export interface ViewSetToolsOptions {
   compact?: boolean
   /** Example arguments per action (`{ create: [{ title: 'Blue shirt', price: '1200.00' }] }`), shown to models. */
   examples?: Record<string, Array<Record<string, unknown>>>
+  /**
+   * Confirm calls with the user before they run: `true`, `'writes'` (every action that is not read-only),
+   * `['create', 'destroy']`, or per action (`{ destroy: true, partialUpdate: (input) => 'price' in input }`).
+   */
+  needsApproval?: ToolkitApproval
 }
 
 /** Scopes for every tool, or per action name with `'*'` as the fallback. */
@@ -128,6 +141,12 @@ export class ViewSetTools extends Toolkit {
       if (scopes?.length) t = { ...t, scopes: [...scopes] }
       const examples = this.opts.examples?.[spec.suffix] ?? this.opts.examples?.[spec.action]
       if (examples?.length) t = { ...t, examples: [...examples] }
+      const approval = approvalFor(
+        this.opts.needsApproval,
+        [spec.suffix, spec.action],
+        t.annotations?.readOnlyHint === true,
+      )
+      if (approval) t = { ...t, needsApproval: approval }
       return t
     })
   }
