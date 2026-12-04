@@ -15,7 +15,7 @@ import {
 } from '@ghuri/rest'
 import { APICallError } from 'ai'
 import type { Agent, AgentInput } from './agent'
-import { type ApprovalDecision, InvalidApproval } from './approvals'
+import { ApprovalConflict, type ApprovalDecision, InvalidApproval } from './approvals'
 import { ModelResolutionError, UsageLimitExceeded } from './errors'
 import { McpServer, type McpServerOptions } from './mcp'
 import {
@@ -44,6 +44,13 @@ export class ModelUnavailable extends APIException {
   static override statusCode = 503
   static override defaultDetail = "The agent's language model is not available."
   static override defaultCode = 'model_unavailable'
+}
+
+/** 409: approvals already decided by another request, or a confirmed tool call still running. */
+export class ApprovalConflictError extends APIException {
+  static override statusCode = 409
+  static override defaultDetail = 'These approvals were already decided.'
+  static override defaultCode = 'approval_conflict'
 }
 
 /** HTTP status and headers of a failed model call (AI SDK `APICallError`, also inside a `RetryError`). */
@@ -270,6 +277,7 @@ export class AgentChatView extends AgentBaseView {
       })
     } catch (err) {
       if (err instanceof ConversationNotFound) throw new NotFound(err.message)
+      if (err instanceof ApprovalConflict) throw new ApprovalConflictError(err.message)
       if (err instanceof InvalidApproval) {
         throw new RestValidationError({ approvals: [err.message] })
       }

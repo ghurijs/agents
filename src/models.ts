@@ -1,4 +1,5 @@
 import {
+  BooleanField,
   CASCADE,
   CharField,
   DateField,
@@ -152,6 +153,31 @@ export class Message extends Model({
   /** The AI SDK model message (`{ role, content }`). */
   toModelMessage(): ModelMessage {
     return { role: this.role, content: this.parts() } as ModelMessage
+  }
+}
+
+/**
+ * A decision on a tool call that needed approval (table `agents_toolapproval`): who decided, when, and how. The unique
+ * `approvalId` makes a decision single-use: two concurrent resumes, or a resume racing a new message, cannot both
+ * claim the same approval.
+ */
+export class ToolApproval extends Model({
+  conversation: new ForeignKey(conversationModel, { onDelete: CASCADE, relatedName: 'toolApprovals' }),
+  approvalId: new CharField({ maxLength: 200, unique: true }),
+  toolCallId: new CharField({ maxLength: 200 }),
+  toolName: new CharField({ maxLength: 200, blank: true, default: '' }),
+  approved: new BooleanField({ default: false }),
+  reason: new TextField({ blank: true, default: '' }),
+  /** The run that took the decision (`Message.runId` of its messages). */
+  runId: new UUIDField({ null: true, blank: true, editable: false }),
+  decidedAt: new DateTimeField({ autoNowAdd: true }),
+}) {
+  declare static objects: Manager<ToolApproval>
+  declare conversationId: string
+  static Meta = { appLabel: 'agents', ordering: ['-decidedAt'], verboseName: 'tool approval' }
+
+  toString(): string {
+    return `${this.toolName} ${this.approved ? 'approved' : 'denied'} (${this.approvalId})`
   }
 }
 

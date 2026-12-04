@@ -25,12 +25,17 @@ import {
   type UIMessageChunk,
 } from 'ai'
 import {
+  type ApprovalClaim,
   type ApprovalDecision,
+  claimApprovals,
+  closingMessage,
   decisionMessage,
   denialMessage,
   InvalidApproval,
   type PendingApproval,
   pendingApprovals,
+  SUPERSEDED_REASON,
+  staleDecisions,
 } from './approvals'
 import { AgentError, ToolInputError } from './errors'
 import {
@@ -217,9 +222,24 @@ export class MessageRecorder {
 
   constructor(
     readonly conversation: Conversation,
-    readonly input: ModelMessage[],
+    private input: ModelMessage[],
     readonly runId?: string,
   ) {}
+
+  /**
+   * Save some of the input now, before the model runs (approval decisions: they must be in the history before the
+   * calls they allow run). Throws when saving fails.
+   */
+  async saveFirst(messages: ModelMessage[]): Promise<void> {
+    if (!messages.length) return
+    await insertMessages(this.conversation, messages, { runId: this.runId })
+    this.input = this.input.filter((m) => !messages.includes(m))
+    try {
+      await this.conversation.save({ updateFields: ['updatedAt'] })
+    } catch (err) {
+      console.error("[ghuri.agents] could not update the conversation's updatedAt:", err)
+    }
+  }
 
   /** The run's response messages so far (the AI SDK's `responseMessages` in `prepareStep`). */
   update(response: ReadonlyArray<ModelMessage>): Promise<void> {
@@ -633,6 +653,9 @@ export class Agent {
     let newMessages: ModelMessage[] =
       typeof input === 'string' ? [{ role: 'user', content: input }] : [...input]
     const pending = history.length ? pendingApprovals(history) : []
+    // Decisions to claim (single use) and tool messages to save before anything runs.
+    let claims: ApprovalClaim[] = []
+    const first: ModelMessage[] = []
     if (opts.approvals) {
       if (!conversation || !opts.conversationId) {
         throw new InvalidApproval('Approvals need the conversationId of the run that asked for them.')
@@ -640,7 +663,13 @@ export class Agent {
       if (newMessages.length) {
         throw new InvalidApproval('Send approval decisions on their own, without a new message.')
       }
-      newMessages = [decisionMessage(pending, opts.approvals)]
+      const decision = decisionMessage(pending, opts.approvals)
+      newMessages = [decision]
+      first.push(decision)
+      claims = opts.approvals.map((d) => {
+        const p = pending.find((x) => x.approvalId === d.approvalId)!
+        return { ...d, toolCallId: p.toolCallId, toolName: p.toolName }
+      })
     } else if (pending.length) {
       if (!newMessages.length) {
         throw new InvalidApproval('This conversation is waiting for approval decisions.', {
@@ -648,7 +677,19 @@ export class Agent {
         })
       }
       // The user moved on: deny what was waiting, so every tool call keeps a result.
-      newMessages = [denialMessage(pending), ...newMessages]
+      const denial = denialMessage(pending)
+      newMessages = [denial, ...newMessages]
+      first.push(denial)
+      claims = pending.map((p) => ({ ...p, approved: false, reason: SUPERSEDED_REASON }))
+    }
+    if (conversation && history.length) {
+      // A confirmed call without a result: still running (refused), or its run died (closed as unknown).
+      const stale = await staleDecisions(history)
+      if (stale.length) {
+        const closing = closingMessage(stale)
+        newMessages = [closing, ...newMessages]
+        first.unshift(closing)
+      }
     }
     const ctx: AgentRunContext = {
       agent: this,
@@ -676,6 +717,12 @@ export class Agent {
       search = this.addToolSearch(set, tools, searchOpts)
       instructions = appendInstructions(instructions, TOOL_SEARCH_NOTE)
     }
+    const recorder = conversation ? new MessageRecorder(conversation, newMessages, ctx.runId) : undefined
+    if (conversation && recorder) {
+      // Claim the decisions (a second claimant gets ApprovalConflict), then save them before any call runs.
+      await claimApprovals(conversation, claims, ctx.runId)
+      await recorder.saveFirst(first)
+    }
     return {
       ctx,
       model,
@@ -686,7 +733,7 @@ export class Agent {
       startedAt: Date.now(),
       usage,
       ...(search ? { search } : {}),
-      ...(conversation ? { recorder: new MessageRecorder(conversation, newMessages, ctx.runId) } : {}),
+      ...(recorder ? { recorder } : {}),
       ...(toolApproval ? { toolApproval } : {}),
       stepUsage: [],
     }

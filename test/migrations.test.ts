@@ -81,6 +81,15 @@ describe('agents migrations', () => {
     ])
   })
 
+  it('ships 0007_tool_approval: single-use approval decisions', async () => {
+    const loader = await MigrationLoader.load({ connection: null })
+    const m = loader.getMigration('agents', '0007_tool_approval')
+    expect([...(loader.graph.parents.get('agents.0007_tool_approval') ?? [])]).toEqual([
+      'agents.0006_message_text',
+    ])
+    expect(m.operations.map((o) => o.describe())).toEqual(['Create model ToolApproval'])
+  })
+
   it('has no changes missing from the migrations', async () => {
     const res = await makeMigrations({ appLabels: ['agents'], check: true, write: false })
     expect(res.migrations.map((g) => g.migration.operations.map((o) => o.describe()))).toEqual([])
@@ -95,6 +104,7 @@ describe('agents migrations', () => {
       ['agents', '0004_message_run_id', true],
       ['agents', '0005_cache_cost', true],
       ['agents', '0006_message_text', true],
+      ['agents', '0007_tool_approval', true],
     ])
     const user = await makeUser('migrated')
     const conv = await Conversation.objects.create({ agent: 'support', user } as any)

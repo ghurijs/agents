@@ -5,12 +5,21 @@ import { z } from 'zod'
 import {
   Agent,
   AgentRouter,
+  ApprovalConflict,
   agentTool,
+  claimApprovals,
+  decisionMessage,
+  getConversationModel,
   InvalidApproval,
   loadMessages,
+  Message,
   ModelTools,
   pendingApprovals,
+  STALE_DECISION_MS,
+  saveMessages,
+  ToolApproval,
   tool,
+  UNKNOWN_OUTCOME,
 } from '../src/index'
 import { backends, makeUser, useHarness } from './helpers'
 import { type ScriptPart, scriptedModel } from './mock'
@@ -184,6 +193,96 @@ for (const using of backends) {
       expect(r.toolCalls.find((c) => c.toolName === 'orders_list')?.output).toBeDefined()
       expect(r.pendingApprovals.map((p) => p.toolName)).toEqual(['orders_update'])
       expect(((await Order.objects.get({ id: order.id })) as any).status).toBe('open')
+    })
+
+    /** Tool results saved for one tool call (all tool messages). */
+    async function resultsFor(conversationId: string, toolCallId: string): Promise<any[]> {
+      return (await loadMessages(conversationId))
+        .filter((m) => m.role === 'tool')
+        .flatMap((m) => m.content as any[])
+        .filter((p) => p.type === 'tool-result' && p.toolCallId === toolCallId)
+    }
+
+    class Chat extends Agent {
+      static override agentName = 'bank'
+      override model = scriptedModel([[{ type: 'text', text: 'Okay.' }]])
+    }
+
+    it('two concurrent resumes run an approved call once (review #2)', async () => {
+      transfers.length = 0
+      const Bank = bank({ amount: 500 })
+      const r = await new Bank().run('send 500')
+      const [approval] = r.pendingApprovals
+      const decide = () =>
+        new Bank().resume(r.conversationId!, [{ approvalId: approval.approvalId, approved: true }])
+      const outcomes = await Promise.allSettled([decide(), decide()])
+      expect(transfers).toEqual([500])
+      expect(outcomes.filter((o) => o.status === 'fulfilled')).toHaveLength(1)
+      const failed = outcomes.find((o) => o.status === 'rejected') as PromiseRejectedResult
+      expect(failed.reason).toBeInstanceOf(InvalidApproval)
+      expect(await resultsFor(r.conversationId!, approval.toolCallId)).toHaveLength(1)
+      expect(await ToolApproval.objects.filter({ approvalId: approval.approvalId }).count()).toBe(1)
+    })
+
+    it('an approval racing a new message: exactly one of them wins (review #2)', async () => {
+      transfers.length = 0
+      const Bank = bank({ amount: 500 })
+      const r = await new Bank().run('send 500')
+      const [approval] = r.pendingApprovals
+      const [approve, cancel] = await Promise.allSettled([
+        new Bank().resume(r.conversationId!, [{ approvalId: approval.approvalId, approved: true }]),
+        new Chat().run('cancel that', { conversationId: r.conversationId }),
+      ])
+      const results = await resultsFor(r.conversationId!, approval.toolCallId)
+      expect(results).toHaveLength(1)
+      if (approve.status === 'fulfilled') {
+        expect(transfers).toEqual([500])
+        expect(cancel.status).toBe('rejected')
+        expect((cancel as PromiseRejectedResult).reason).toBeInstanceOf(ApprovalConflict)
+      } else {
+        expect(transfers).toEqual([])
+        expect(cancel.status).toBe('fulfilled')
+        expect(results[0].output.type).toBe('execution-denied')
+      }
+    })
+
+    it('the decision is saved before the approved call runs (review #2)', async () => {
+      let decisionsSeen = -1
+      class Watched extends bank({ amount: 500 }) {
+        override async onToolCall(_call: unknown, ctx: any) {
+          const rows: any[] = await Message.objects.filter({ conversation: ctx.conversationId, role: 'tool' })
+          decisionsSeen = rows.filter((m) => m.content.includes('tool-approval-response')).length
+        }
+      }
+      const r = await new Watched().run('send 500')
+      await new Watched().resume(r.conversationId!, [
+        { approvalId: r.pendingApprovals[0].approvalId, approved: true },
+      ])
+      expect(decisionsSeen).toBe(1)
+    })
+
+    it('a confirmed call whose run died: 409 while it may run, then closed as unknown (review #2)', async () => {
+      transfers.length = 0
+      const Bank = bank({ amount: 500 })
+      const r = await new Bank().run('send 500')
+      const c: any = await getConversationModel().objects.get({ id: r.conversationId })
+      const [p] = r.pendingApprovals
+      // The run that took the decision died after saving it, before the call reported a result.
+      await claimApprovals(c, [{ ...p, approved: true }])
+      await saveMessages(c, [
+        decisionMessage(r.pendingApprovals, [{ approvalId: p.approvalId, approved: true }]),
+      ])
+      await expect(new Chat().run('hello?', { conversationId: r.conversationId })).rejects.toBeInstanceOf(
+        ApprovalConflict,
+      )
+      await ToolApproval.objects
+        .filter({ approvalId: p.approvalId })
+        .update({ decidedAt: new Date(Date.now() - STALE_DECISION_MS - 1000) })
+      const next = await new Chat().run('hello?', { conversationId: r.conversationId })
+      expect(next.text).toBe('Okay.')
+      const [closed] = await resultsFor(r.conversationId!, p.toolCallId)
+      expect(closed.output).toEqual({ type: 'error-text', value: UNKNOWN_OUTCOME })
+      expect(transfers).toEqual([])
     })
 
     it('stream(): resumes with approvals too', async () => {

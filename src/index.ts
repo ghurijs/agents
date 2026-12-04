@@ -17,13 +17,22 @@ export {
   type ToolsInput,
 } from './agent'
 export {
+  type ApprovalClaim,
+  ApprovalConflict,
   type ApprovalDecision,
+  claimApprovals,
+  closingMessage,
   decisionMessage,
   denialMessage,
   InvalidApproval,
   type PendingApproval,
   pendingApprovals,
+  STALE_DECISION_MS,
   SUPERSEDED_REASON,
+  staleDecisions,
+  UNKNOWN_OUTCOME,
+  type UnfinishedDecision,
+  unfinishedDecisions,
 } from './approvals'
 export { AgentsConfig } from './apps'
 export {
@@ -39,6 +48,7 @@ export {
   type AgentClass,
   AgentRouter,
   type AgentRouterOptions,
+  ApprovalConflictError,
   agentAuthenticationClasses,
   ConversationDetailView,
   ConversationListView,
@@ -96,6 +106,7 @@ export {
   RUN_STATUSES,
   Run,
   type RunStatus,
+  ToolApproval,
   USAGE_PERIODS,
   USAGE_SCOPES,
   Usage,
