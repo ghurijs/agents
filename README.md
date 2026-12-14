@@ -595,8 +595,8 @@ AGENTS: {
 
 Every run is checked before it starts (`run()`, `stream()`, the chat view, MCP `ask_<agent>`, `enqueue()` and the
 queued run itself) and counted when it ends. Over the limit, `run()` / `enqueue()` throw `UsageLimitExceeded`
-(`period`, `limit`, `used`, `resetsAt`, `wait`), the chat view answers `429` with `Retry-After` until the window
-resets, and MCP returns an `isError` result. The tenant is the carried one (`@ghuri/tenants`); only the scopes
+(`period`, `limit`, `used`, `resetsAt`, `wait`), the chat view and your own views answer `429` with `Retry-After`
+until the window resets, and MCP returns an `isError` result. The tenant is the carried one (`@ghuri/tenants`); only the scopes
 you name are counted. `getUsage({ user })` and `GET /agents/usage/` report `{ used, limit, remaining, resetsAt }`
 per scope and period; `usageLimitReached` and `usageRecorded` are signals; `import '@ghuri/agents/admin'` shows
 `Usage` and `Run` in the admin. Limits are soft: runs that start together pass the same check, and the run that

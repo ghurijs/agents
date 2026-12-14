@@ -1,4 +1,10 @@
-import { ImproperlyConfigured, path, tryGetContext, type UrlPatterns } from '@ghuri/core'
+import {
+  ImproperlyConfigured,
+  path,
+  registerExceptionHandler,
+  tryGetContext,
+  type UrlPatterns,
+} from '@ghuri/core'
 import {
   APIException,
   type APIRequest,
@@ -100,6 +106,23 @@ export function modelCallError(err: unknown): unknown {
  */
 export function usageThrottled(err: UsageLimitExceeded): Throttled {
   return new Throttled(err.wait, `Token usage limit reached for this ${err.period}.`, 'usage_limit_exceeded')
+}
+
+// A project's own view that runs or enqueues an agent answers the same 429 as the chat view instead of a 500. An
+// `EXCEPTION_HANDLER` or a handler the project registers itself comes first.
+const HANDLER_KEY = Symbol.for('ghuri.agents.exceptionHandler')
+if (!(globalThis as Record<symbol, unknown>)[HANDLER_KEY]) {
+  ;(globalThis as Record<symbol, unknown>)[HANDLER_KEY] = true
+  registerExceptionHandler(UsageLimitExceeded, (err: UsageLimitExceeded) => {
+    const throttled = usageThrottled(err)
+    return Response.json(
+      { detail: String(throttled.detail) },
+      {
+        status: throttled.statusCode,
+        headers: throttled.wait === null ? {} : { 'Retry-After': String(throttled.wait) },
+      },
+    )
+  })
 }
 
 /** `AGENTS.AUTHENTICATION_CLASSES`, else `REST_FRAMEWORK.DEFAULT_AUTHENTICATION_CLASSES`. */
