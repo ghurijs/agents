@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.11
 
 - **Fix:** `UsageLimitExceeded` from `run()`, `stream()` or `enqueue()` in a project's own view is a `429` with
   `Retry-After`, like the chat view's. It was a 500. `registerExceptionHandler(UsageLimitExceeded, …)` changes the answer.
