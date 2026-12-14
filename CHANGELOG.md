@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Security:** logging a `UsageLimitExceeded` no longer prints the whole user, password hash included:
+  `error.subject.user` is still readable but is not enumerable.
+
 ## 0.1.0-alpha.9
 
 - Hono 5: the `hono` peer and dev dependency is now `^5.0.0`, and `engines.node` is `>=22.12` (Hono 5 needs it). Apps

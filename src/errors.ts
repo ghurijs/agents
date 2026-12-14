@@ -48,7 +48,7 @@ export class ModelResolutionError extends AgentError {}
  * period (`AGENTS.USAGE_LIMITS`). The chat view answers `429` with `Retry-After: wait`; MCP returns a tool error.
  */
 export class UsageLimitExceeded extends AgentError {
-  /** Who is over the limit. */
+  /** Who is over the limit. `subject.user` is not enumerable, so logging the error does not print the user. */
   readonly subject: UsageSubject
   readonly period: UsagePeriod
   /** The limit in tokens. */
@@ -71,7 +71,9 @@ export class UsageLimitExceeded extends AgentError {
     super(
       `Token usage limit reached for ${opts.subject.scope} ${opts.subject.key}: ${opts.used} of ${opts.limit} tokens this ${opts.period}. Resets at ${opts.resetsAt.toISOString()}.`,
     )
-    this.subject = opts.subject
+    // Logs and error reports print an error's enumerable properties: keep the user instance readable, not printed.
+    const { user, ...subject } = opts.subject
+    this.subject = Object.defineProperty(subject, 'user', { value: user, enumerable: false }) as UsageSubject
     this.period = opts.period
     this.limit = opts.limit
     this.used = opts.used

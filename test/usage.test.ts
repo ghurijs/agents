@@ -1,5 +1,7 @@
 // Token usage limits (AGENTS.USAGE_LIMITS): counted per subject and window, checked before every run.
+
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { inspect } from 'node:util'
 import { SessionAuthentication, TokenAuthentication } from '@ghuri/auth/rest'
 import { include, path, registerContextCarrier, taskHandlers, unregisterContextCarrier } from '@ghuri/core'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -116,6 +118,10 @@ for (const using of backends) {
         expect(err).toBeInstanceOf(UsageLimitExceeded)
         expect(err).toMatchObject({ period: 'day', limit: 20, used: 30, wait: 3600 })
         expect(err.subject).toMatchObject({ scope: 'user', key: String(alice.pk) })
+        // Readable in code, absent from logs: the user instance holds a password hash.
+        expect(err.subject.user).toBe(alice)
+        expect(Object.keys(err.subject)).toEqual(['scope', 'key'])
+        expect(inspect(err, { depth: 10 })).not.toContain(alice.password)
         expect(err.resetsAt.toISOString()).toBe('2026-11-24T00:00:00.000Z')
         expect(err.message).toBe(
           `Token usage limit reached for user ${alice.pk}: 30 of 20 tokens this day. Resets at 2026-11-24T00:00:00.000Z.`,
