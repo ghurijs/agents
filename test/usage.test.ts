@@ -3,7 +3,16 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { inspect } from 'node:util'
 import { SessionAuthentication, TokenAuthentication } from '@ghuri/auth/rest'
-import { include, path, registerContextCarrier, taskHandlers, unregisterContextCarrier } from '@ghuri/core'
+import {
+  include,
+  path,
+  registerContextCarrier,
+  registerExceptionHandler,
+  taskHandlers,
+  unregisterContextCarrier,
+} from '@ghuri/core'
+import { type APIRequest, APIView } from '@ghuri/rest'
+import type { Context } from 'hono'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   Agent,
@@ -41,7 +50,22 @@ class Helper extends Agent {
 }
 
 const router = new AgentRouter().register('helper', Helper)
-const urls = () => [path('agents/', include(router.urls))]
+/** A project's own views that run an agent: a REST view and a plain one. */
+class AskView extends APIView {
+  override authenticationClasses = [TokenAuthentication]
+  async post(request: APIRequest) {
+    return { text: (await new Helper().run('hi', { user: request.user })).text }
+  }
+}
+async function plainAsk(c: Context) {
+  const [user] = (await new TokenAuthentication().authenticate(c))!
+  return c.json({ text: (await new Helper().run('hi', { user })).text })
+}
+const urls = () => [
+  path('agents/', include(router.urls)),
+  path('api/ask/', AskView.asView()),
+  path('plain/', plainAsk),
+]
 
 const tenant = new AsyncLocalStorage<string>()
 const tenantCarrier = {
@@ -310,6 +334,40 @@ for (const using of backends) {
         expect(warn.mock.calls.length).toBeLessThanOrEqual(1)
       } finally {
         usageRecorded.disconnect(bad)
+      }
+    })
+
+    it("a project's own views answer the chat view's 429, not a 500", async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(new Date('2026-11-23T22:00:00Z'))
+      const alice = await makeUser('alice')
+      const headers = { Authorization: `Token ${await tokenFor(alice)}` }
+      limits({ user: { day: 10 } })
+      await new Helper().run('spend it', { user: alice })
+      const chat = await h.client.post('/agents/helper/chat', { json: { message: 'hi' }, headers })
+      expect(chat.status).toBe(429)
+      const body = await chat.json()
+      for (const [url, init] of [
+        ['/api/ask/', { json: {} }],
+        ['/plain/', { json: {} }],
+        ['/plain/', { headers: { accept: 'text/html' } }],
+      ] as Array<[string, any]>) {
+        const res = await h.client.post(url, { ...init, headers: { ...headers, ...init.headers } })
+        expect([url, res.status, res.headers.get('retry-after')]).toEqual([url, 429, '7200'])
+        expect(await res.json()).toEqual(body)
+      }
+      expect(body).toEqual({
+        detail: 'Token usage limit reached for this day. Expected available in 7200 seconds.',
+      })
+      // A handler of the project wins.
+      const off = registerExceptionHandler(UsageLimitExceeded, (err, c) =>
+        c.json({ upgrade: (err as UsageLimitExceeded).period }, 402),
+      )
+      try {
+        const res = await h.client.post('/api/ask/', { json: {}, headers })
+        expect([res.status, await res.json()]).toEqual([402, { upgrade: 'day' }])
+      } finally {
+        off()
       }
     })
 

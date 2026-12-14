@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Fix:** `UsageLimitExceeded` from `run()`, `stream()` or `enqueue()` in a project's own view is a `429` with
+  `Retry-After`, like the chat view's. It was a 500. `registerExceptionHandler(UsageLimitExceeded, …)` changes the answer.
+
 ## 0.1.0-alpha.10
 
 - **Security:** logging a `UsageLimitExceeded` no longer prints the whole user, password hash included:
