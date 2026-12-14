@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.10
 
 - **Security:** logging a `UsageLimitExceeded` no longer prints the whole user, password hash included:
   `error.subject.user` is still readable but is not enumerable.
