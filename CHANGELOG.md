@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Long conversations**: `history` on an agent (or `AGENTS.HISTORY`) limits how much of a stored conversation a run
+  sends: `{ maxMessages, maxTokens, summarize, keepToolResults }`. Over a limit, the oldest whole turns are cut down
+  to half of it (tool calls keep their results; the last turn is always sent). `summarize` has a model summarize
+  what is cut into the instructions (`true`: the agent's model, or `{ model, instructions }`); its tokens count towards
+  `USAGE_LIMITS` but not as runs, and a failing summarizer only leaves the turns out. `keepToolResults` replaces large
+  tool results of older turns with a note. The database keeps every message; cuts are `ConversationSummary` rows
+  (**migration `0008_conversation_summary`: run `ghuri migrate`**). New exports: `ConversationSummary`, `loadHistory`,
+  `cutIndex`, `omitOldToolResults`, `transcript`, `summaryPrompt`, `estimateTokens`, `HistoryOptions`,
+  `SummarizeOptions`; `ctx.summary` in the run context; `recordUsage(…, { runs })`.
+
 ## 0.1.0-alpha.12
 
 - **Fix:** generated tools refuse an id sent as a JSON number beyond 2^53 (`send it as a string`). Parsing had already

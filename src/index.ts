@@ -47,6 +47,20 @@ export {
   UsageLimitExceeded,
 } from './errors'
 export {
+  cutIndex,
+  DEFAULT_SUMMARY_INSTRUCTIONS,
+  estimateTokens,
+  type HistoryOptions,
+  loadHistory,
+  OMITTED_RESULT_NOTE,
+  omitOldToolResults,
+  type StoredHistory,
+  SUMMARY_HEADING,
+  type SummarizeOptions,
+  summaryPrompt,
+  transcript,
+} from './history'
+export {
   AgentChatView,
   type AgentClass,
   AgentRouter,
@@ -109,6 +123,7 @@ export {
   AbstractConversation,
   Conversation,
   type ConversationModelClass,
+  ConversationSummary,
   conversationFields,
   DEFAULT_CONVERSATION_MODEL,
   getConversationModel,

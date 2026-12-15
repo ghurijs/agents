@@ -405,6 +405,13 @@ or the account that created it. Return `undefined` from `getConversationOwner()`
 identified; the endpoints then refuse unauthenticated callers, and an incomplete owner is
 `InvalidConversationOwner` (401).
 
+Long conversations: `history = { maxMessages: 40, summarize: true, keepToolResults: 3 }` on an agent (or
+`AGENTS.HISTORY`) sends only what fits. Over a limit, the oldest whole turns are cut down to half of it (a
+`ConversationSummary` row records the cut, runs load only later messages), `summarize` has a model write a summary
+of them that is added to the instructions (its tokens count towards usage limits), and `keepToolResults` replaces
+large tool results of older turns with a note. `maxTokens` estimates 4 characters per token. The database keeps
+every message.
+
 The conversation's `agent` column is the agent name: the `AgentRouter.register()` name over HTTP/MCP, otherwise
 `static agentName` (falling back to the class name — set `agentName` explicitly, minifiers rename classes).
 
@@ -673,6 +680,7 @@ AGENTS: {
   TRACE_RUNS: false,                                       // true / { messages: true }: save a Run per run
   USAGE_LIMITS: { user: { day: 200_000 } },                // token budgets (user / tenant / anon); off by default
   PRICES: { 'anthropic:claude-haiku-4-5': { input: 1, output: 5, cachedInput: 0.1, cacheWrite: 1.25 } },
+  HISTORY: { maxMessages: 40, summarize: true },           // long conversations; default: send everything
 }
 ```
 
