@@ -2,6 +2,7 @@ import { tryGetContext } from '@ghuri/core'
 import type { AuthenticationClass, PermissionClass } from '@ghuri/rest'
 import { IsAuthenticated } from '@ghuri/rest'
 import type { LanguageModel } from 'ai'
+import type { HistoryOptions } from './history'
 import type { PricesSetting } from './pricing'
 import type { ProviderContext } from './providers'
 import type { UsageLimitsSetting } from './usage'
@@ -56,6 +57,11 @@ export interface AgentsSettings {
   TRACE_RUNS?: boolean | { messages?: boolean }
   /** Check tool arguments against their schemas before tools run, for agents that don't set `strictToolInput`. */
   STRICT_TOOL_INPUT?: boolean
+  /**
+   * How much stored history runs send, for agents that don't set `history`: `{ maxMessages: 60, summarize: true }`.
+   * Default: every message.
+   */
+  HISTORY?: HistoryOptions
   /**
    * The conversation model, `'app_label.ModelName'` (default `'agents.Conversation'`), like Django's
    * `AUTH_USER_MODEL`. Point it at your own model built from `conversationFields` (e.g. a tenant-scoped one) before

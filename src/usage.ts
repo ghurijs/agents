@@ -302,7 +302,8 @@ let warned = false
 
 /**
  * Add a run's tokens to the current day and month of every subject: missing rows are inserted (conflicts ignored),
- * then all of them are incremented in the database, so concurrent runs lose nothing. Never throws.
+ * then all of them are incremented in the database, so concurrent runs lose nothing. `opts.runs` (default 1) is
+ * added to `Usage.runs`: 0 for tokens spent outside a run (a history summary). Never throws.
  */
 export async function recordUsage(
   agent: Agent,
@@ -310,6 +311,7 @@ export async function recordUsage(
   subjects: UsageSubject[],
   usage: LanguageModelUsage | undefined,
   cost: number | null = null,
+  opts: { runs?: number } = {},
 ): Promise<void> {
   if (!subjects.length || !memoryAvailable()) return
   const tokens = usageTokens(usage)
@@ -330,7 +332,7 @@ export async function recordUsage(
       cachedInputTokens: F('cachedInputTokens').add(tokens.cachedInputTokens),
       cacheWriteTokens: F('cacheWriteTokens').add(tokens.cacheWriteTokens),
       totalTokens: F('totalTokens').add(tokens.totalTokens),
-      runs: F('runs').add(1),
+      runs: F('runs').add(opts.runs ?? 1),
       updatedAt: now,
     })
   } catch (err) {

@@ -1,4 +1,5 @@
 import {
+  BigIntegerField,
   BooleanField,
   CASCADE,
   CharField,
@@ -246,6 +247,32 @@ export class Run extends Model({
 
   toString(): string {
     return `${this.agent} ${this.status} (${String(this.id)})`
+  }
+}
+
+/**
+ * Where a long conversation's history starts for the model (table `agents_conversationsummary`): runs send only the
+ * messages after `throughMessage`, with `content` (a summary of everything up to it, possibly empty) added to the
+ * instructions. Written when a run's history goes over the agent's `history` limits; the messages themselves stay.
+ */
+export class ConversationSummary extends Model({
+  conversation: new ForeignKey(conversationModel, { onDelete: CASCADE, relatedName: 'summaries' }),
+  /** Id of the last message the cut covers: runs load the messages after it. */
+  throughMessage: new BigIntegerField(),
+  /** Summary of the conversation up to `throughMessage` ('' when the agent does not summarize). */
+  content: new TextField({ blank: true, default: '' }),
+  /** `'<provider>:<model-id>'` that wrote the summary ('' without one). */
+  model: new CharField({ maxLength: 200, blank: true, default: '' }),
+  inputTokens: new PositiveIntegerField({ null: true, blank: true }),
+  outputTokens: new PositiveIntegerField({ null: true, blank: true }),
+  createdAt: new DateTimeField({ autoNowAdd: true }),
+}) {
+  declare static objects: Manager<ConversationSummary>
+  declare conversationId: string
+  static Meta = { appLabel: 'agents', ordering: ['-id'], verboseName: 'conversation summary' }
+
+  toString(): string {
+    return `${String(this.conversationId)} through message ${this.throughMessage}`
   }
 }
 

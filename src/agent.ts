@@ -43,16 +43,26 @@ import {
 } from './approvals'
 import { AgentError, ToolInputError } from './errors'
 import {
+  cutIndex,
+  DEFAULT_SUMMARY_INSTRUCTIONS,
+  type HistoryOptions,
+  loadHistory,
+  omitOldToolResults,
+  resolveHistoryOptions,
+  type StoredHistory,
+  SUMMARY_HEADING,
+  summaryPrompt,
+} from './history'
+import {
   ConversationNotFound,
   type ConversationOwner,
   createConversation,
   getConversation,
   insertMessages,
-  loadMessages,
   memoryAvailable,
   titleFrom,
 } from './memory'
-import type { Conversation } from './models'
+import { type Conversation, ConversationSummary } from './models'
 import { type StepUsage, stepCost, sumUsage, totalCost } from './pricing'
 import { resolveModel } from './providers'
 import { type EnqueueOptions, enqueueRun } from './queue'
@@ -145,8 +155,13 @@ export interface AgentRunContext {
   conversation?: Conversation
   /** The conversation's owner lookup (`RunOptions.owner` / `getConversationOwner()`), when not the auth user. */
   owner?: ConversationOwner
-  /** Full prompt: stored history + the new messages. Hooks may edit it. */
+  /**
+   * Full prompt: stored history + the new messages. Hooks may edit it. With `agent.history` limits, the stored part
+   * is what the limits keep.
+   */
   messages: ModelMessage[]
+  /** Summary of the conversation before the stored history sent (`history.summarize`); added to the instructions. */
+  summary?: string
   /** The new messages of this run (saved to memory with the response). */
   newMessages: ModelMessage[]
   signal?: AbortSignal
@@ -463,6 +478,12 @@ export class Agent {
   /** Use conversation memory when the `agents` app is installed (default true). */
   memory = true
   /**
+   * How much of a stored conversation each run sends: `{ maxMessages: 60 }`, `{ maxTokens: 30_000, summarize: true }`,
+   * `{ keepToolResults: 3 }`. Default `AGENTS.HISTORY`, else every message; `false` sends every message even when
+   * `AGENTS.HISTORY` is set. The database keeps the whole conversation either way.
+   */
+  history?: HistoryOptions | false
+  /**
    * Check tool arguments against each tool's schema before it runs: unknown arguments, missing required ones,
    * values outside an enum and wrong types come back to the model as one clear error it can correct. Default
    * `AGENTS.STRICT_TOOL_INPUT` (false).
@@ -717,12 +738,14 @@ export class Agent {
     // Before the model and the conversation: a refused run leaves nothing behind.
     const usage = await this.checkUsage(user, opts.request)
     const agentName = this.getName()
+    this.getHistoryOptions() // bad `history` options fail every run, not only continued ones
     // Resolve the model first: a missing provider / key / binding must not leave an empty conversation behind.
     const model = await resolveModel(this.model, undefined, { agent: agentName, user })
     const useMemory = opts.memory ?? (this.memory !== false && memoryAvailable())
     const owner = await this.resolveOwner(user, opts)
     let conversation: Conversation | undefined
     let history: ModelMessage[] = []
+    let summary: string | undefined
     if (opts.conversationId) {
       if (!memoryAvailable()) {
         throw new ImproperlyConfigured(
@@ -730,7 +753,12 @@ export class Agent {
         )
       }
       conversation = await getConversation(agentName, opts.conversationId, user, { owner })
-      history = await loadMessages(conversation)
+      ;({ messages: history, summary } = await this.shapeHistory(conversation, {
+        user,
+        usage,
+        model,
+        signal: opts.signal,
+      }))
     } else if (useMemory) {
       conversation = await createConversation(agentName, user, {
         title: opts.title ?? titleFrom(input),
@@ -794,6 +822,7 @@ export class Agent {
       conversationId: conversation ? String(conversation.pk) : undefined,
       ...(owner ? { owner } : {}),
       messages: [...history, ...newMessages],
+      ...(summary ? { summary } : {}),
       newMessages,
       signal: opts.signal,
       request: opts.request,
@@ -810,6 +839,7 @@ export class Agent {
       search = this.addToolSearch(set, tools, searchOpts)
       instructions = appendInstructions(instructions, TOOL_SEARCH_NOTE)
     }
+    if (ctx.summary) instructions = appendInstructions(instructions, `${SUMMARY_HEADING}\n${ctx.summary}`)
     const recorder = conversation
       ? new MessageRecorder(
           conversation,
@@ -846,6 +876,85 @@ export class Agent {
       ...(toolApproval ? { toolApproval } : {}),
       stepUsage: [],
     }
+  }
+
+  /** The agent's checked `history` options (or `AGENTS.HISTORY`); undefined: send every message. */
+  getHistoryOptions(): HistoryOptions | undefined {
+    return resolveHistoryOptions(this.history, agentsSettings().HISTORY, `${this.constructor.name}.history`)
+  }
+
+  /**
+   * The stored history a run sends, and the summary of what came before it. Loads the messages after the
+   * conversation's last cut; when they go over the `history` limits, cuts the oldest turns (saving a
+   * `ConversationSummary`, with a summary under `summarize`), and shortens old tool results under `keepToolResults`.
+   */
+  protected async shapeHistory(
+    conversation: Conversation,
+    run: { user: RequestUser; usage: UsageSubject[]; model: LanguageModel; signal?: AbortSignal },
+  ): Promise<{ messages: ModelMessage[]; summary?: string }> {
+    const opts = this.getHistoryOptions()
+    const stored = await loadHistory(conversation)
+    let summary = stored.cut?.content || undefined
+    let messages = stored.messages
+    if (!opts) return { messages, summary }
+    const at = cutIndex(stored, opts)
+    if (at > 0) {
+      messages = stored.messages.slice(at)
+      summary = await this.saveCut(conversation, stored, at, summary, opts, run)
+    }
+    if (opts.keepToolResults) messages = omitOldToolResults(messages, opts.keepToolResults)
+    return { messages, summary }
+  }
+
+  /**
+   * Record that runs now start after message `stored.ids[at - 1]`, with the summary of everything before (written
+   * by the summarizer under `summarize`, else the previous one). A summarizer that fails leaves no cut: this run
+   * just leaves the oldest turns out, and the next one tries again. Returns the summary.
+   */
+  protected async saveCut(
+    conversation: Conversation,
+    stored: StoredHistory,
+    at: number,
+    previous: string | undefined,
+    opts: HistoryOptions,
+    run: { user: RequestUser; usage: UsageSubject[]; model: LanguageModel; signal?: AbortSignal },
+  ): Promise<string | undefined> {
+    let content = previous ?? ''
+    let label = ''
+    let usage: LanguageModelUsage | undefined
+    if (opts.summarize) {
+      const so = typeof opts.summarize === 'object' ? opts.summarize : {}
+      try {
+        const model = so.model
+          ? await resolveModel(so.model, undefined, { agent: this.getName(), user: run.user })
+          : run.model
+        label = modelLabel(so.model ?? this.model ?? model)
+        const r = await generateText({
+          model,
+          instructions: so.instructions ?? DEFAULT_SUMMARY_INSTRUCTIONS,
+          prompt: summaryPrompt(previous ?? '', stored.messages.slice(0, at)),
+          ...(run.signal ? { abortSignal: run.signal } : {}),
+        })
+        content = r.text.trim()
+        usage = r.usage
+        await recordUsage(this, run.user, run.usage, r.usage, stepCost(label, r.usage), { runs: 0 })
+      } catch (err) {
+        if (run.signal?.aborted) throw err
+        console.warn(
+          `[ghuri] ${this.constructor.name}: summarizing conversation ${String(conversation.pk)} failed, its oldest messages are left out of this run: ${errorText(err)}`,
+        )
+        return previous
+      }
+    }
+    await ConversationSummary.objects.create({
+      conversation,
+      throughMessage: stored.ids[at - 1],
+      content,
+      model: label,
+      inputTokens: usage?.inputTokens ?? null,
+      outputTokens: usage?.outputTokens ?? null,
+    } as any)
+    return content || undefined
   }
 
   /** Add `find_tools` to a tool set; returns which tools are always sent and which are loaded on demand. */
