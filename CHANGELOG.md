@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.13
 
 - **Long conversations**: `history` on an agent (or `AGENTS.HISTORY`) limits how much of a stored conversation a run
   sends: `{ maxMessages, maxTokens, summarize, keepToolResults }`. Over a limit, the oldest whole turns are cut down
