@@ -307,7 +307,14 @@ export class ViewSetTools extends Toolkit {
         const args = { ...(input ?? {}) }
         const kwargs: Record<string, unknown> = {}
         if (lookup) {
-          kwargs[lookup.kwarg] = args[lookup.param]
+          const id = args[lookup.param]
+          // JSON numbers past 2^53 were rounded while parsing: the id may now name another row.
+          if (typeof id === 'number' && Number.isInteger(id) && !Number.isSafeInteger(id)) {
+            throw new ToolError(`'${lookup.param}' is too large for a number: send it as a string.`, {
+              status: 400,
+            })
+          }
+          kwargs[lookup.kwarg] = id
           delete args[lookup.param]
         }
         const method = typeof args.method === 'string' ? args.method.toUpperCase() : undefined

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Fix:** generated tools refuse an id sent as a JSON number beyond 2^53 (`send it as a string`). Parsing had already
+  rounded it, so the tool could read or change another row.
+
 ## 0.1.0-alpha.11
 
 - **Fix:** `UsageLimitExceeded` from `run()`, `stream()` or `enqueue()` in a project's own view is a `429` with

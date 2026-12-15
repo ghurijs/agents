@@ -323,6 +323,12 @@ for (const using of backends) {
       expect(other.body.result.isError).toBe(true)
       expect(other.body.result.content[0].text).toMatch(/HTTP 404/)
 
+      const rounded = await rpc('tools/call', { name: 'orders_retrieve', arguments: { id: 2 ** 53 + 2 } })
+      expect(rounded.body.result.isError).toBe(true)
+      expect(rounded.body.result.content[0].text).toMatch(
+        /'id' is too large for a number: send it as a string/,
+      )
+
       const invalid = await rpc('tools/call', { name: 'orders_retrieve', arguments: {} })
       expect(invalid.body.result.isError).toBe(true)
       expect(invalid.body.result.content[0].text).toMatch(/Missing required argument 'id'/)
