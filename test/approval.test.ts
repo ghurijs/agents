@@ -51,6 +51,9 @@ function bank(input: Record<string, unknown>, prompts: any[][] = []) {
     static override agentName = 'bank'
     override model = banker(input, prompts)
     override permissionClasses = []
+    // These tests race requests on purpose to test the approval claims, the second line of defence behind the turn
+    // lock (test/turns.test.ts), which would otherwise refuse the second request first.
+    override concurrentTurns = true
     @tool({
       description: 'Transfer money',
       input: z.object({ amount: z.number() }),
@@ -207,6 +210,7 @@ for (const using of backends) {
     class Chat extends Agent {
       static override agentName = 'bank'
       override model = scriptedModel([[{ type: 'text', text: 'Okay.' }]])
+      override concurrentTurns = true
     }
 
     it('two concurrent resumes run an approved call once (review #2)', async () => {

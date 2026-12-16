@@ -37,7 +37,9 @@ import {
 import { getConversationModel, Message } from './models'
 import { consumeAgentQueue } from './queue'
 import { agentsSettings, defaultPermissionClasses } from './settings'
+import { followStream, uiStreamResponse } from './streams'
 import { registerAgent } from './tasks'
+import { ConversationBusy, runningTurn } from './turns'
 import { getUsage, usageWindowJSON } from './usage'
 
 export type AgentClass = new () => Agent
@@ -57,6 +59,18 @@ export class ApprovalConflictError extends APIException {
   static override statusCode = 409
   static override defaultDetail = 'These approvals were already decided.'
   static override defaultCode = 'approval_conflict'
+}
+
+/** 409 + `Retry-After`: another turn of this conversation is still running (`agent.concurrentTurns` off). */
+export class ConversationBusyError extends APIException {
+  static override statusCode = 409
+  static override defaultDetail =
+    'This conversation is still answering an earlier message. Try again when it has finished.'
+  static override defaultCode = 'conversation_busy'
+  constructor(retryAfter: number, detail?: string) {
+    super(detail ?? null)
+    this.wait = retryAfter
+  }
 }
 
 /** HTTP status and headers of a failed model call (AI SDK `APICallError`, also inside a `RetryError`). */
@@ -182,6 +196,19 @@ abstract class AgentBaseView extends APIView {
   protected requireMemory(): void {
     if (!memoryAvailable()) throw new NotFound('Conversation memory is not enabled (install AgentsConfig).')
   }
+
+  /** The requesting user's (or owner's) conversation `id` with this agent, or `NotFound`. */
+  protected async ownedConversation(request: APIRequest, id: string): Promise<any> {
+    this.requireMemory()
+    const owner = await this.requestOwner(request)
+    if (!owner && !request.user.isAuthenticated) throw new NotAuthenticated()
+    try {
+      return await getConversation(this.agentName, id, request.user, { owner })
+    } catch (err) {
+      if (err instanceof ConversationNotFound) throw new NotFound(err.message)
+      throw err
+    }
+  }
 }
 
 function wantsStream(request: APIRequest): boolean {
@@ -301,6 +328,7 @@ export class AgentChatView extends AgentBaseView {
     } catch (err) {
       if (err instanceof ConversationNotFound) throw new NotFound(err.message)
       if (err instanceof ApprovalConflict) throw new ApprovalConflictError(err.message)
+      if (err instanceof ConversationBusy) throw new ConversationBusyError(err.retryAfter)
       if (err instanceof InvalidApproval) {
         throw new RestValidationError({ approvals: [err.message] })
       }
@@ -354,15 +382,7 @@ export class ConversationListView extends AgentBaseView {
  */
 export class ConversationDetailView extends AgentBaseView {
   protected async conversation(request: APIRequest, id: string): Promise<any> {
-    this.requireMemory()
-    const owner = await this.requestOwner(request)
-    if (!owner && !request.user.isAuthenticated) throw new NotAuthenticated()
-    try {
-      return await getConversation(this.agentName, id, request.user, { owner })
-    } catch (err) {
-      if (err instanceof ConversationNotFound) throw new NotFound(err.message)
-      throw err
-    }
+    return this.ownedConversation(request, id)
   }
 
   async get(request: APIRequest, kwargs: Record<string, any>): Promise<APIResponse> {
@@ -382,6 +402,23 @@ export class ConversationDetailView extends AgentBaseView {
     const conv = await this.conversation(request, String(kwargs.id))
     await conv.delete()
     return new APIResponse(null, { status: 204 })
+  }
+}
+
+/**
+ * `GET <name>/chat/<conversationId>/stream` — resume the stream of the conversation's running turn (what
+ * `useChat({ resume: true })` requests, with the conversation id as the chat id): the recorded chunks from the start,
+ * then the new ones until the answer ends. 204 when nothing is running or the agent does not record its streams
+ * (`resumableStreams`); then read the saved messages (`conversations/<id>/`).
+ */
+export class AgentStreamResumeView extends AgentBaseView {
+  async get(request: APIRequest, kwargs: Record<string, any>): Promise<Response> {
+    const conv = await this.ownedConversation(request, String(kwargs.id))
+    const turn = await runningTurn(String(conv.pk))
+    if (!turn?.resumable) return new Response(null, { status: 204 })
+    return uiStreamResponse(followStream(String(conv.pk), String(turn.runId), { ghuri: tryGetContext() }), {
+      headers: { 'x-conversation-id': String(conv.pk) },
+    })
   }
 }
 
@@ -486,6 +523,9 @@ export class AgentRouter {
         }),
         path(`${name}/conversations/<uuid:id>/`, ConversationDetailView.asView(init), {
           name: `${prefix}-${name}-conversation`,
+        }),
+        path(`${name}/chat/<uuid:id>/stream`, AgentStreamResumeView.asView(init), {
+          name: `${prefix}-${name}-stream`,
         }),
       )
     }

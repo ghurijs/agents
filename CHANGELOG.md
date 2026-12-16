@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **One answer at a time per conversation**: a run takes its conversation's turn (`ConversationTurn`, a lease renewed
+  while it runs) before reading the history; a second message meanwhile gets `ConversationBusy`, over HTTP **409**
+  `conversation_busy` with `Retry-After`, instead of both answers interleaving in the history. `run(…, { waitForTurn })`
+  waits instead; background runs wait up to 60 s; a dead run's turn is free when its lease ends; `concurrentTurns =
+  true` turns it off. **Migration `0009_turns_and_streams`: run `ghuri migrate`.**
+- **Keep-alive**: agent SSE streams send a `: keep-alive` comment after 15 s without output (`AGENTS.STREAM_KEEPALIVE`),
+  so idle-cutting proxies keep them open.
+- **Resumable streams** (opt-in, `resumableStreams` / `AGENTS.RESUMABLE_STREAMS`): streamed answers are recorded
+  (`StreamChunk`) and `GET <name>/chat/<conversationId>/stream` replays and follows a running answer (204 when none),
+  what `useChat({ id: conversationId, resume: true })` requests. New exports: `ConversationTurn`, `StreamChunk`,
+  `ConversationBusy`, `ConversationBusyError`, `AgentStreamResumeView`, `acquireTurn`, `runningTurn`, `withKeepAlive`,
+  `recordStream`, `followStream`, `uiStreamResponse`.
+
 ## 0.1.0-alpha.13
 
 - **Long conversations**: `history` on an agent (or `AGENTS.HISTORY`) limits how much of a stored conversation a run

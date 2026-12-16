@@ -65,8 +65,10 @@ export {
   type AgentClass,
   AgentRouter,
   type AgentRouterOptions,
+  AgentStreamResumeView,
   ApprovalConflictError,
   agentAuthenticationClasses,
+  ConversationBusyError,
   ConversationDetailView,
   ConversationListView,
   ModelUnavailable,
@@ -124,6 +126,7 @@ export {
   Conversation,
   type ConversationModelClass,
   ConversationSummary,
+  ConversationTurn,
   conversationFields,
   DEFAULT_CONVERSATION_MODEL,
   getConversationModel,
@@ -134,6 +137,7 @@ export {
   RUN_STATUSES,
   Run,
   type RunStatus,
+  StreamChunk,
   TOOL_APPROVAL_STATES,
   ToolApproval,
   type ToolApprovalState,
@@ -192,6 +196,15 @@ export {
 } from './queue'
 export { type AgentsSettings, agentsSettings, type ProviderConfig } from './settings'
 export {
+  DEFAULT_KEEPALIVE_MS,
+  followStream,
+  recordStream,
+  STREAM_FLUSH_MS,
+  STREAM_POLL_MS,
+  uiStreamResponse,
+  withKeepAlive,
+} from './streams'
+export {
   AGENT_TASK_MAX_ATTEMPTS,
   AGENT_TASK_NAME,
   type AgentTaskJob,
@@ -248,6 +261,7 @@ export {
   type ViewSetToolsOptions,
 } from './tools/viewset'
 export { modelLabel, type RunFinishedArgs, runFinished } from './trace'
+export { acquireTurn, ConversationBusy, runningTurn, TURN_LEASE_MS, type TurnLease } from './turns'
 export {
   checkUsage,
   clientIdent,

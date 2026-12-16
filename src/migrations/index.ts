@@ -7,6 +7,7 @@ import m0005_cache_cost from './0005_cache_cost'
 import m0006_message_text from './0006_message_text'
 import m0007_tool_approval from './0007_tool_approval'
 import m0008_conversation_summary from './0008_conversation_summary'
+import m0009_turns_and_streams from './0009_turns_and_streams'
 
 export {
   m0001_initial,
@@ -17,6 +18,7 @@ export {
   m0006_message_text,
   m0007_tool_approval,
   m0008_conversation_summary,
+  m0009_turns_and_streams,
 }
 
 /** Every migration of this app by name, in order. */
@@ -29,4 +31,5 @@ export const migrations = {
   '0006_message_text': m0006_message_text,
   '0007_tool_approval': m0007_tool_approval,
   '0008_conversation_summary': m0008_conversation_summary,
+  '0009_turns_and_streams': m0009_turns_and_streams,
 }

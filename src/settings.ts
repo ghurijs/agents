@@ -63,6 +63,16 @@ export interface AgentsSettings {
    */
   HISTORY?: HistoryOptions
   /**
+   * Send an SSE comment (`: keep-alive`) after this many ms without output on agent streams, so proxies that cut idle
+   * connections keep them open while the model thinks (default 15 000; `false` turns it off).
+   */
+  STREAM_KEEPALIVE?: number | false
+  /**
+   * Record streamed answers in the database so clients can resume them after a lost connection, for agents that don't
+   * set `resumableStreams` (default false).
+   */
+  RESUMABLE_STREAMS?: boolean
+  /**
    * The conversation model, `'app_label.ModelName'` (default `'agents.Conversation'`), like Django's
    * `AUTH_USER_MODEL`. Point it at your own model built from `conversationFields` (e.g. a tenant-scoped one) before
    * the first `migrate`; `agents.Conversation` then gets no table.
