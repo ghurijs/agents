@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.14
 
 - **One answer at a time per conversation**: a run takes its conversation's turn (`ConversationTurn`, a lease renewed
   while it runs) before reading the history; a second message meanwhile gets `ConversationBusy`, over HTTP **409**
