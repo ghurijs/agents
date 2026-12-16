@@ -457,6 +457,17 @@ Programmatically: `const s = await agent.stream(input, { user })` → `s.toUIMes
 `s.toUIMessageStream()`, `s.textStream`, `await s.done` (final `AgentRunResult`; rejects with the provider's error —
 rate limit, overload, bad request — when the stream fails).
 
+### Reliable chat
+
+One answer at a time per conversation: a run takes the conversation's turn (`ConversationTurn`, a lease renewed while
+it runs) before it reads the history; a second message meanwhile gets **409** `conversation_busy` with `Retry-After`
+(`ConversationBusy` from code; `waitForTurn: ms` waits, background runs wait a minute; `concurrentTurns = true`
+opts out). Streams send `: keep-alive` SSE comments after 15 s of silence (`AGENTS.STREAM_KEEPALIVE`). With
+`resumableStreams = true` (or `AGENTS.RESUMABLE_STREAMS`), streams are recorded (`StreamChunk`) and
+`GET <name>/chat/<conversationId>/stream` replays and follows a running answer (204 when none), which is what
+`useChat({ id: conversationId, resume: true })` requests. Runs finish and save even when the client disconnects.
+Migration `0009_turns_and_streams`.
+
 ## 9. MCP server
 
 `agents.mcp(options)` returns URL patterns for a **Streamable HTTP** MCP endpoint (JSON-RPC 2.0 over POST with
@@ -681,6 +692,8 @@ AGENTS: {
   USAGE_LIMITS: { user: { day: 200_000 } },                // token budgets (user / tenant / anon); off by default
   PRICES: { 'anthropic:claude-haiku-4-5': { input: 1, output: 5, cachedInput: 0.1, cacheWrite: 1.25 } },
   HISTORY: { maxMessages: 40, summarize: true },           // long conversations; default: send everything
+  STREAM_KEEPALIVE: 15_000,                                // SSE ': keep-alive' after 15 s of silence (false: off)
+  RESUMABLE_STREAMS: false,                                // record streams so clients can resume them
 }
 ```
 

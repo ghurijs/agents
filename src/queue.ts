@@ -104,6 +104,9 @@ function textOf(content: unknown): string {
   return content.map((p: any) => (p?.type === 'text' ? p.text : '')).join('')
 }
 
+/** How long a background run waits for a running turn of its conversation (`RunOptions.waitForTurn`). */
+export const BACKGROUND_TURN_WAIT_MS = 60_000
+
 /**
  * Run a background job (queue consumer, `agents.run` task). Every attempt saves its messages with the job's
  * `runId`, step by step. A retry whose earlier attempt saved some steps continues from them (no input sent again,
@@ -151,6 +154,8 @@ export async function runJob(
     conversationId,
     context: job.context,
     ...(job.runId ? { runId: job.runId } : {}),
+    // A chat turn still answering in the same conversation: wait for it rather than fail the job.
+    waitForTurn: BACKGROUND_TURN_WAIT_MS,
     // The owner resolved at enqueue (null: the user); there is no request here for `getConversationOwner()`.
     ...(job.owner !== undefined ? { owner: job.owner } : {}),
   })

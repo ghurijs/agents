@@ -115,6 +115,7 @@ describe('agents migrations', () => {
       ['agents', '0006_message_text', true],
       ['agents', '0007_tool_approval', true],
       ['agents', '0008_conversation_summary', true],
+      ['agents', '0009_turns_and_streams', true],
     ])
     const user = await makeUser('migrated')
     const conv = await Conversation.objects.create({ agent: 'support', user } as any)

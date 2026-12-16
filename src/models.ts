@@ -276,6 +276,54 @@ export class ConversationSummary extends Model({
   }
 }
 
+/**
+ * The turn a conversation is answering (table `agents_conversationturn`, one row per conversation): which run holds
+ * it and until when. A run takes the turn before it reads the history and renews it while it lives; a second turn
+ * started meanwhile gets `ConversationBusy`. A run that died frees it when `expiresAt` passes.
+ */
+export class ConversationTurn extends Model({
+  conversation: new ForeignKey(conversationModel, { onDelete: CASCADE, relatedName: 'turns', unique: true }),
+  runId: new UUIDField(),
+  startedAt: new DateTimeField(),
+  /** The lease: renewed while the run lives. */
+  expiresAt: new DateTimeField(),
+  /** When the run finished (null while it runs). */
+  finishedAt: new DateTimeField({ null: true, blank: true }),
+  /** The run's UI stream is being recorded in `StreamChunk` (a client can resume it). */
+  resumable: new BooleanField({ default: false }),
+}) {
+  declare static objects: Manager<ConversationTurn>
+  declare conversationId: string
+  static Meta = { appLabel: 'agents', verboseName: 'conversation turn' }
+
+  toString(): string {
+    return `${String(this.conversationId)} (${String(this.runId)})`
+  }
+}
+
+/**
+ * Recorded UI message stream chunks of a run (table `agents_streamchunk`), so a client that lost its stream can resume
+ * it (`GET <name>/chat/<conversationId>/stream`). `data` is a JSON array of chunks; the row with `last` ends the run's
+ * stream. A conversation's rows are deleted when its next turn starts.
+ */
+export class StreamChunk extends Model({
+  conversation: new ForeignKey(conversationModel, { onDelete: CASCADE, relatedName: 'streamChunks' }),
+  runId: new UUIDField({ dbIndex: true }),
+  seq: new PositiveIntegerField(),
+  data: new TextField(),
+  last: new BooleanField({ default: false }),
+  createdAt: new DateTimeField({ autoNowAdd: true }),
+}) {
+  declare static objects: Manager<StreamChunk>
+  declare conversationId: string
+  static Meta = {
+    appLabel: 'agents',
+    ordering: ['runId', 'seq'],
+    verboseName: 'stream chunk',
+    uniqueTogether: [['runId', 'seq']],
+  }
+}
+
 /** `Usage.scope` values: who a run counts against. */
 export const USAGE_SCOPES = ['user', 'tenant', 'anon'] as const
 export type UsageScope = (typeof USAGE_SCOPES)[number]

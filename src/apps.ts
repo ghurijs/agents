@@ -1,6 +1,15 @@
 import { AppConfig } from '@ghuri/core'
 import * as agentsMigrations from './migrations/index'
-import { Conversation, ConversationSummary, Message, Run, ToolApproval, Usage } from './models'
+import {
+  Conversation,
+  ConversationSummary,
+  ConversationTurn,
+  Message,
+  Run,
+  StreamChunk,
+  ToolApproval,
+  Usage,
+} from './models'
 
 /** `path` when running from the TypeScript sources (makemigrations), undefined in dist / on Workers. */
 function appPath(): string | undefined {
@@ -26,5 +35,14 @@ export class AgentsConfig extends AppConfig {
   // Relations to the user and conversation models are written with `swappableModel()` /
   // `swappableDependency()`, so the same files follow `AUTH_USER_MODEL` and `AGENTS.CONVERSATION_MODEL`.
   override migrations = agentsMigrations
-  override models = { Conversation, Message, Run, Usage, ToolApproval, ConversationSummary }
+  override models = {
+    Conversation,
+    Message,
+    Run,
+    Usage,
+    ToolApproval,
+    ConversationSummary,
+    ConversationTurn,
+    StreamChunk,
+  }
 }

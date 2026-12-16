@@ -10,7 +10,6 @@ import type { APIRequest, PermissionClass } from '@ghuri/rest'
 import { NotAuthenticated, PermissionDenied } from '@ghuri/rest'
 import {
   tool as aiTool,
-  createUIMessageStreamResponse,
   generateText,
   type JSONSchema7,
   jsonSchema,
@@ -67,6 +66,7 @@ import { type StepUsage, stepCost, sumUsage, totalCost } from './pricing'
 import { resolveModel } from './providers'
 import { type EnqueueOptions, enqueueRun } from './queue'
 import { agentsSettings, DEFAULT_MAX_STEPS, defaultPermissionClasses } from './settings'
+import { recordStream, uiStreamResponse } from './streams'
 import { type AgentTaskResult, enqueueAsTask, enqueueMode } from './tasks'
 import { inContext, toToolError } from './tools/execute'
 import {
@@ -82,6 +82,7 @@ import { checkToolInput, describeTool } from './tools/shaping'
 import { collectDeclaredTools, isToolDecorator, standaloneTool, type ToolDecorator } from './tools/tool'
 import { type AgentTool, isAgentTool, isToolkit, type ToolContext, type Toolkit } from './tools/types'
 import { modelLabel, recordRun } from './trace'
+import { acquireTurn, type TurnLease } from './turns'
 import { checkUsage, recordUsage, type UsageSubject } from './usage'
 
 /** What `agent.enqueue()` returns. */
@@ -141,6 +142,11 @@ export interface RunOptions {
    * pending approval must be decided. `agent.resume(conversationId, approvals)` is the shortcut.
    */
   approvals?: ApprovalDecision[]
+  /**
+   * How long to wait (ms) for another running turn of the conversation to finish before `ConversationBusy` (default
+   * 0: fail at once). Background jobs wait 60 seconds.
+   */
+  waitForTurn?: number
 }
 
 /** Per-run state passed to `instructions(ctx)` and the hooks. */
@@ -226,6 +232,8 @@ interface Prepared {
   toolApproval?: Record<string, (input: unknown, opts: { toolCallId: string }) => Promise<string>>
   /** Usage of the steps that finished so far. */
   stepUsage: StepUsage[]
+  /** The conversation's turn, held until the run finished or failed. */
+  turn?: TurnLease
 }
 
 /**
@@ -484,6 +492,18 @@ export class Agent {
    */
   history?: HistoryOptions | false
   /**
+   * Let several turns of one conversation run at once. Default false: a run takes the conversation's turn before it
+   * reads the history, and a second message sent meanwhile gets `ConversationBusy` (HTTP 409), so two answers never
+   * interleave in the history.
+   */
+  concurrentTurns = false
+  /**
+   * Record streamed answers so a client that lost the stream can resume it: `GET <name>/chat/<conversationId>/stream`
+   * (what `useChat({ resume: true })` requests). Default `AGENTS.RESUMABLE_STREAMS` (false). Writes a few rows per
+   * second to the database while a stream runs.
+   */
+  resumableStreams?: boolean
+  /**
    * Check tool arguments against each tool's schema before it runs: unknown arguments, missing required ones,
    * values outside an enum and wrong types come back to the model as one clear error it can correct. Default
    * `AGENTS.STRICT_TOOL_INPUT` (false).
@@ -733,7 +753,36 @@ export class Agent {
   }
 
   protected async prepare(input: AgentInput, opts: RunOptions): Promise<Prepared> {
+    const lease: { turn?: TurnLease } = {}
+    try {
+      return await this.prepareRun(input, opts, lease)
+    } catch (err) {
+      // Nothing ran: give the conversation's turn back at once.
+      await lease.turn?.release().catch(() => {})
+      throw err
+    }
+  }
+
+  /**
+   * Take the conversation's turn for this run (`concurrentTurns` off): another running turn makes it wait up to
+   * `opts.waitForTurn` ms, then `ConversationBusy`.
+   */
+  protected async takeTurn(
+    conversation: Conversation,
+    runId: string,
+    opts: RunOptions,
+  ): Promise<TurnLease | undefined> {
+    if (this.concurrentTurns) return undefined
+    return acquireTurn(conversation, runId, { waitMs: opts.waitForTurn ?? 0 })
+  }
+
+  private async prepareRun(
+    input: AgentInput,
+    opts: RunOptions,
+    lease: { turn?: TurnLease },
+  ): Promise<Prepared> {
     const user = opts.user ?? anonymousUser
+    const runId = opts.runId ?? crypto.randomUUID()
     if (opts.checkPermissions) await this.checkPermissions(user, opts.request)
     // Before the model and the conversation: a refused run leaves nothing behind.
     const usage = await this.checkUsage(user, opts.request)
@@ -753,6 +802,8 @@ export class Agent {
         )
       }
       conversation = await getConversation(agentName, opts.conversationId, user, { owner })
+      // Before reading the history: a turn still running would save its answer after what we read.
+      lease.turn = await this.takeTurn(conversation, runId, opts)
       ;({ messages: history, summary } = await this.shapeHistory(conversation, {
         user,
         usage,
@@ -764,6 +815,7 @@ export class Agent {
         title: opts.title ?? titleFrom(input),
         owner,
       })
+      lease.turn = await this.takeTurn(conversation, runId, opts)
     }
     let newMessages: ModelMessage[] =
       typeof input === 'string' ? [{ role: 'user', content: input }] : [...input]
@@ -815,7 +867,7 @@ export class Agent {
     const ctx: AgentRunContext = {
       agent: this,
       agentName,
-      runId: opts.runId ?? crypto.randomUUID(),
+      runId,
       user,
       input,
       conversation,
@@ -874,6 +926,7 @@ export class Agent {
       ...(search ? { search } : {}),
       ...(recorder ? { recorder } : {}),
       ...(toolApproval ? { toolApproval } : {}),
+      ...(lease.turn ? { turn: lease.turn } : {}),
       stepUsage: [],
     }
   }
@@ -1064,7 +1117,11 @@ export class Agent {
     // Count the tokens first: they were spent even if saving or `afterRun` fails. Never throws.
     await recordUsage(this, p.ctx.user, p.usage, r.usage, cost)
     const messages = [...p.ctx.newMessages, ...r.responseMessages]
-    if (p.recorder) await p.recorder.finish(r.responseMessages)
+    try {
+      if (p.recorder) await p.recorder.finish(r.responseMessages)
+    } finally {
+      await p.turn?.release()
+    }
     const result: AgentRunResult = {
       text: r.text,
       messages,
@@ -1091,7 +1148,11 @@ export class Agent {
     if (p.stepUsage.length) {
       await recordUsage(this, p.ctx.user, p.usage, sumUsage(p.stepUsage), totalCost(p.stepUsage))
     }
-    await p.recorder?.settle()
+    try {
+      await p.recorder?.settle()
+    } finally {
+      await p.turn?.release().catch(() => {})
+    }
     await this.recordRun(p, undefined, error)
     return error
   }
@@ -1224,7 +1285,12 @@ export class Agent {
     })()
     done.catch(() => {})
     p.ghuri?.executionCtx?.waitUntil(done.catch(() => {}))
-    return new AgentStream(result, done, p.ctx.conversationId, failure)
+    const resumable = (this.resumableStreams ?? agentsSettings().RESUMABLE_STREAMS ?? false) && !!p.turn
+    return new AgentStream(result, done, p.ctx.conversationId, failure, {
+      runId: p.ctx.runId,
+      ...(resumable && p.turn ? { recordTo: p.turn } : {}),
+      ...(p.ghuri ? { ghuri: p.ghuri } : {}),
+    })
   }
 }
 
@@ -1241,7 +1307,10 @@ export class AgentStream {
     readonly conversationId?: string,
     /** The stream's error, once `onError` reported one (already sent to UI clients as an `error` chunk). */
     private readonly failure: { error?: unknown } = {},
+    private readonly options: { runId?: string; recordTo?: TurnLease; ghuri?: GhuriContext } = {},
   ) {}
+
+  private recorded = false
 
   /** Plain text deltas. */
   get textStream(): AsyncIterable<string> & ReadableStream<string> {
@@ -1262,7 +1331,7 @@ export class AgentStream {
         part.type === 'start' && conversationId ? { conversationId } : undefined,
       onError: (error: unknown) => errorText(error),
     } as any) as unknown as ReadableStream<UIMessageChunk>
-    return stream.pipeThrough(
+    const out = stream.pipeThrough(
       new TransformStream<UIMessageChunk, UIMessageChunk>({
         async flush(controller) {
           try {
@@ -1275,17 +1344,29 @@ export class AgentStream {
         },
       }),
     )
+    const { recordTo, runId, ghuri } = this.options
+    if (!recordTo || !runId || !conversationId || this.recorded) return out
+    // Resumable: one branch for the client, one recorded in the database; a client that leaves cancels only its own.
+    this.recorded = true
+    const [client, record] = out.tee()
+    const recording = recordStream(record, { conversationId, runId, turn: recordTo, ghuri })
+    ghuri?.executionCtx?.waitUntil(recording)
+    return client
   }
 
-  /** An SSE `Response` in the AI SDK UI message stream protocol (header `x-conversation-id`). */
-  toUIMessageStreamResponse(init: { status?: number; headers?: Record<string, string> } = {}): Response {
-    return createUIMessageStreamResponse({
-      status: init.status,
+  /**
+   * An SSE `Response` in the AI SDK UI message stream protocol (header `x-conversation-id`), with a `: keep-alive`
+   * comment after `AGENTS.STREAM_KEEPALIVE` ms (default 15 000) without output.
+   */
+  toUIMessageStreamResponse(
+    init: { status?: number; headers?: Record<string, string>; keepAlive?: number | false } = {},
+  ): Response {
+    return uiStreamResponse(this.toUIMessageStream(), {
+      ...init,
       headers: {
         ...(this.conversationId ? { 'x-conversation-id': this.conversationId } : {}),
         ...(init.headers ?? {}),
       },
-      stream: this.toUIMessageStream(),
     })
   }
 }
